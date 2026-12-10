@@ -72,3 +72,17 @@ def confirmed_pre_send_failure(error: Exception) -> bool:
         and error.failure.pre_send_confirmed
         and error.failure.posted_count == 0
     )
+
+
+def connection_pre_send_failure(error: Exception) -> bool:
+    if not confirmed_pre_send_failure(error):
+        return False
+
+    cause = error.__cause__
+    causes = cause.causes if isinstance(cause, MenuParseError) else (cause,)
+    return bool(causes) and all(
+        isinstance(item, CollectionError)
+        and item.failure is not None
+        and item.failure.kind == "connection"
+        for item in causes
+    )

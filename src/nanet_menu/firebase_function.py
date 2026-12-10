@@ -6,10 +6,10 @@ import os
 import re
 import time
 from copy import deepcopy
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
-from typing import Any, Literal
-from urllib.parse import parse_qs
+from typing import Any, Literal, NamedTuple
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -20,8 +20,14 @@ from firebase_functions.options import Timezone
 from google.cloud.firestore_v1.services.firestore import FirestoreClient
 
 from nanet_menu.app import run
-from nanet_menu.errors import DeliveryError, confirmed_pre_send_failure
-from nanet_menu.formatter import format_failure_alert_payload
+from nanet_menu.config import Settings
+from nanet_menu.errors import DeliveryError, confirmed_pre_send_failure, connection_pre_send_failure
+from nanet_menu.formatter import (
+    LEGACY_RETRY_HINT_TEXT,
+    RETRY_HINT_BLOCK_ID,
+    RETRY_HINT_TEXT,
+    format_failure_alert_payload,
+)
 from nanet_menu.retry_store import (
     FIRESTORE_BUDGET,
     RetryIdentity,
@@ -37,14 +43,25 @@ from nanet_menu.slack import post_message_to_slack, update_message_to_slack
 LOGGER = logging.getLogger(__name__)
 SEOUL = ZoneInfo("Asia/Seoul")
 KOREAN_HOLIDAYS = holidays.KR()
+_FIREBASE_SETTINGS = Settings(timeout=(5.0, 30.0), max_connect_failures=2)
 _GITHUB_DISPATCH_URL = (
     "https://api.github.com/repos/yunhozz/nanet-menu-bot/"
     "actions/workflows/daily-menu.yml/dispatches"
 )
+_GITHUB_RUNS_URL = (
+    "https://api.github.com/repos/yunhozz/nanet-menu-bot/actions/workflows/daily-menu.yml/runs"
+)
 _RETRY_ACTION_ID = "retry_daily_menu"
+_RETRY_EPHEMERAL_MESSAGES = {
+    "duplicate": "이미 다시 보내는 중입니다. 잠시만 기다려 주세요.",
+    "stale": "지난 버튼입니다. 메시지의 최신 버튼을 눌러 주세요.",
+    "blocked": "이 알림은 더 이상 다시 보낼 수 없습니다. 관리자에게 알려 주세요.",
+}
 
 
-def _post_failure_alert(target: date, error: Exception) -> None:
+def _post_failure_alert(
+    target: date, error: Exception, *, note: str | None = None, allow_retry: bool = True
+) -> None:
     bot_token = os.environ.get("SLACK_BOT_TOKEN")
     channel_id = os.environ.get("SLACK_CHANNEL_ID")
     if not bot_token or not channel_id:
@@ -52,15 +69,17 @@ def _post_failure_alert(target: date, error: Exception) -> None:
         return
     LOGGER.info("Slack 실패 알림 전송 시작")
     try:
+        retry_allowed = allow_retry and confirmed_pre_send_failure(error)
         post_message_to_slack(
             bot_token,
             channel_id,
             format_failure_alert_payload(
                 target,
-                str(error),
-                retry_date=target if confirmed_pre_send_failure(error) else None,
-                retry_allowed=confirmed_pre_send_failure(error),
+                error,
+                retry_date=target if retry_allowed else None,
+                retry_allowed=retry_allowed,
                 delivery_failure=error.failure if isinstance(error, DeliveryError) else None,
+                note=note,
             ),
         )
     except Exception:
@@ -80,10 +99,46 @@ def _post_daily_menu(target: date | None = None) -> None:
         )
         return
     try:
-        run(delivery_date, dry_run=False)
+        run(delivery_date, dry_run=False, settings=_FIREBASE_SETTINGS)
     except Exception as error:
+        outcome = None
+        token = os.environ.get("GITHUB_ACTIONS_TOKEN")
+        if token and connection_pre_send_failure(error):
+            try:
+                outcome = _dispatch_workflow(delivery_date.isoformat(), token).outcome
+            except Exception:
+                outcome = "unknown"
+            if outcome == "accepted":
+                LOGGER.warning(
+                    "GitHub Actions 자동 재시도 요청이 수락되었습니다: %s",
+                    delivery_date,
+                    exc_info=error,
+                )
+                return
+
         LOGGER.exception("식단 알림 실행 실패: %s", error)
-        _post_failure_alert(delivery_date, error)
+        if outcome == "not_created":
+            _post_failure_alert(delivery_date, error, note="자동 재시도를 시작하지 못했습니다.")
+        elif outcome == "config":
+            _post_failure_alert(
+                delivery_date,
+                error,
+                note="자동 재시도 설정에 문제가 있어 관리자 확인이 필요합니다.",
+                allow_retry=False,
+            )
+        elif outcome == "unknown":
+            _post_failure_alert(
+                delivery_date,
+                error,
+                note=(
+                    "자동으로 다시 보내기를 요청했지만 시작됐는지 확인하지 못했습니다. "
+                    "중복 게시를 막기 위해 버튼은 없습니다. 몇 분 안에 식단이 올라오지 않으면 "
+                    "관리자에게 알려 주세요."
+                ),
+                allow_retry=False,
+            )
+        else:
+            _post_failure_alert(delivery_date, error)
         raise
 
 
@@ -92,7 +147,6 @@ def _post_daily_menu(target: date | None = None) -> None:
     timezone=Timezone("Asia/Seoul"),
     region="asia-northeast3",
     timeout_sec=300,
-    min_instances=1,
     max_instances=1,
     concurrency=1,
     retry_count=0,
@@ -101,6 +155,7 @@ def _post_daily_menu(target: date | None = None) -> None:
         "SLACK_CHANNEL_ID",
         "NAVER_API_HUB_CLIENT_ID",
         "NAVER_API_HUB_CLIENT_SECRET",
+        "GITHUB_ACTIONS_TOKEN",
     ],
 )
 def post_daily_menu(_event: scheduler_fn.ScheduledEvent) -> None:
@@ -142,6 +197,26 @@ def _parse_retry_value(value: str) -> tuple[str, str]:
     ):
         raise ValueError("잘못된 날짜 또는 세대입니다.")
     return value, generation
+
+
+def _send_ephemeral(response_url: str, text: str, *, entered_at: float) -> None:
+    try:
+        parsed_url = urlsplit(response_url)
+        if parsed_url.scheme != "https" or parsed_url.hostname != "hooks.slack.com":
+            return
+
+        remaining = 2.5 - (time.monotonic() - entered_at)
+        if remaining < 0.3:
+            return
+        requests.post(
+            response_url,
+            json={"response_type": "ephemeral", "replace_original": False, "text": text},
+            timeout=(min(0.5, remaining), min(0.8, remaining)),
+            allow_redirects=False,
+        )
+    except Exception:
+        # URL이 HTTP 예외에 포함될 수 있으므로 기록하지 않는다.
+        pass
 
 
 @https_fn.on_request(
@@ -219,9 +294,10 @@ def retry_daily_menu(request: https_fn.Request) -> https_fn.Response:
     except (ValueError, TypeError):
         return https_fn.Response("Invalid retry message or date", status=400)
 
+    response_url = payload.get("response_url")
     attempt_id = uuid4().hex
     try:
-        _get_retry_store().claim_and_enqueue(
+        result = _get_retry_store().claim_and_enqueue(
             retry_request,
             attempt_id=attempt_id,
             deadline=entered_at + FIRESTORE_BUDGET,
@@ -229,27 +305,93 @@ def retry_daily_menu(request: https_fn.Request) -> https_fn.Response:
     except Exception:
         # 원본 interaction/secret/SDK 예외 본문은 기록하지 않는다.
         LOGGER.error("재전송 durable handoff 저장 실패 또는 결과 불명. 수동 확인이 필요합니다.")
+        notice = "요청을 저장하지 못했습니다. 잠시 후 다시 눌러 주세요."
+    else:
+        notice = _RETRY_EPHEMERAL_MESSAGES.get(result.outcome)
+
+    if notice is not None and isinstance(response_url, str):
+        _send_ephemeral(response_url, notice, entered_at=entered_at)
     return https_fn.Response("", status=200)
 
 
-_PROGRESS = "식단 재전송 중"
-_ACCEPTED = "재전송 요청이 접수되었습니다. 결과는 새 식단 알림으로 확인해 주세요."
-_UNKNOWN = (
-    "재전송 요청의 접수 여부를 확인하지 못했습니다. "
-    "중복 실행을 막기 위해 다시 요청하지 않습니다. 관리자 확인이 필요합니다."
+_PROGRESS = "다시 보내는 중입니다…"
+_ACCEPTED = (
+    "다시 보내기를 시작했습니다. 1~2분 안에 식단이 올라오고, 실패하면 새 알림으로 알려 드립니다."
 )
-_BLOCKED = "재전송을 시작하지 못했습니다. 관리자 확인이 필요합니다."
-_REJECTED = "재전송 요청이 거절되었습니다. 원인을 확인한 후 다시 시도해 주세요."
-_REJECTED_DISPATCH_CODES: frozenset[int] = frozenset()
+_UNKNOWN = (
+    "요청 결과를 확인하지 못해 중복 게시를 막으려고 버튼을 잠갔습니다. "
+    "몇 분 안에 식단이 올라오지 않으면 관리자에게 알려 주세요."
+)
+_BLOCKED = "봇 설정 문제로 다시 보내지 못했습니다. 관리자 확인이 필요합니다."
+_REJECTED = "다시 보내기 요청이 처리되지 않았습니다. 잠시 후 다시 눌러 주세요."
 _STATUS_BLOCK_ID = "nanet_retry_status"
 
 
-def _classify_dispatch(status_code: int | None) -> Literal["accepted", "rejected", "unknown"]:
+class DispatchResult(NamedTuple):
+    outcome: Literal["accepted", "not_created", "config", "unknown"]
+    status_code: int | None
+    reason: str | None
+
+
+def _dispatch_workflow(target_date: str, token: str) -> DispatchResult:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    payload = {"ref": "master", "inputs": {"dry_run": "false", "target_date": target_date}}
+    started = datetime.now(UTC)
+    try:
+        response = requests.post(
+            _GITHUB_DISPATCH_URL,
+            headers=headers,
+            json=payload,
+            timeout=(3.05, 10),
+            allow_redirects=False,
+        )
+        status_code = response.status_code
+    except requests.ConnectTimeout:
+        return DispatchResult("not_created", None, "dispatch_not_sent")
+    except Exception:
+        status_code = None
+
     if status_code in {200, 204}:
-        return "accepted"
-    if status_code in _REJECTED_DISPATCH_CODES:
-        return "rejected"
-    return "unknown"
+        return DispatchResult("accepted", status_code, None)
+    if status_code == 429:
+        return DispatchResult("not_created", status_code, "dispatch_rate_limited")
+    if status_code is not None and 300 <= status_code < 500:
+        return DispatchResult("config", status_code, "dispatch_config_error")
+
+    params = {
+        "event": "workflow_dispatch",
+        "created": ">=" + (started - timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "per_page": 5,
+    }
+    expected_title = f"Daily menu post {target_date}"
+    for delay in (2, 3, 3):
+        time.sleep(delay)
+        try:
+            response = requests.get(
+                _GITHUB_RUNS_URL,
+                headers=headers,
+                params=params,
+                timeout=(2, 3),
+                allow_redirects=False,
+            )
+            if response.status_code != 200:
+                continue
+            runs = response.json().get("workflow_runs")
+            if isinstance(runs, list) and any(
+                isinstance(run, dict)
+                and run.get("display_title") == expected_title
+                and "conclusion" in run
+                and run["conclusion"] in (None, "success")
+                for run in runs
+            ):
+                return DispatchResult("accepted", status_code, None)
+        except Exception:
+            continue
+    return DispatchResult("unknown", status_code, "dispatch_result_unknown")
 
 
 def _validate_outbox(outbox: object) -> None:
@@ -330,13 +472,18 @@ def _message_with_status(
 ) -> dict:
     result = deepcopy(message)
     blocks = []
-    text = result["text"]
+    hint_texts = (RETRY_HINT_TEXT, LEGACY_RETRY_HINT_TEXT)
+    removed_texts = set(hint_texts)
     for block in result["blocks"]:
-        if block.get("block_id") == _STATUS_BLOCK_ID:
-            for element in block.get("elements", []):
-                suffix = "\n" + element.get("text", "")
-                if text.endswith(suffix):
-                    text = text[: -len(suffix)]
+        element_texts = [element.get("text") for element in block.get("elements", [])]
+        if block.get("block_id") == _STATUS_BLOCK_ID or (
+            block["type"] == "context"
+            and (
+                block.get("block_id") == RETRY_HINT_BLOCK_ID
+                or any(text in hint_texts for text in element_texts)
+            )
+        ):
+            removed_texts.update(text for text in element_texts if isinstance(text, str))
             continue
         if block["type"] == "actions":
             elements = [
@@ -348,6 +495,12 @@ def _message_with_status(
                 blocks.append({**block, "elements": elements})
         else:
             blocks.append(block)
+    text = result["text"]
+    while True:
+        body, newline, last_line = text.rpartition("\n")
+        if not newline or last_line not in removed_texts:
+            break
+        text = body
     blocks.append(
         {
             "type": "context",
@@ -365,7 +518,7 @@ def _message_with_status(
                 "elements": [
                     {
                         "type": "button",
-                        "text": {"type": "plain_text", "text": "식단 전송 재시도"},
+                        "text": {"type": "plain_text", "text": "다시 보내기"},
                         "action_id": _RETRY_ACTION_ID,
                         "value": value,
                         "style": "primary",
@@ -436,31 +589,15 @@ def _process_retry_attempt(outbox: dict[str, Any], *, worker_id: str) -> None:
         LOGGER.error("dispatching 저장 실패 또는 불명. POST를 시작하지 않습니다.")
         return
 
-    status_code = None
-    try:
-        response = requests.post(
-            _GITHUB_DISPATCH_URL,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "Authorization": f"Bearer {os.environ['GITHUB_ACTIONS_TOKEN']}",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-            json={
-                "ref": "master",
-                "inputs": {"dry_run": "false", "target_date": outbox["target_date"]},
-            },
-            timeout=(0.5, 1.0),
-            allow_redirects=False,
-        )
-        status_code = response.status_code
-    except requests.RequestException:
-        LOGGER.error("GitHub 재전송 접수 여부 불명. 자동 재요청하지 않습니다.")
-    outcome = _classify_dispatch(status_code)
-    if outcome == "rejected":
+    result = _dispatch_workflow(outbox["target_date"], os.environ["GITHUB_ACTIONS_TOKEN"])
+    if result.outcome == "not_created":
         generation = uuid4().hex
         try:
             if not store.make_retryable(
-                owner, next_generation=generation, dispatch_status_code=status_code
+                owner,
+                next_generation=generation,
+                dispatch_status_code=result.status_code,
+                reason=result.reason,
             ):
                 return
         except Exception:
@@ -474,20 +611,25 @@ def _process_retry_attempt(outbox: dict[str, Any], *, worker_id: str) -> None:
             except Exception:
                 LOGGER.error("버튼 복원과 조건부 차단 저장 실패. 수동 확인이 필요합니다.")
         return
+    new_state, status = {
+        "config": ("blocked", _BLOCKED),
+        "accepted": ("accepted", _ACCEPTED),
+        "unknown": ("unknown", _UNKNOWN),
+    }[result.outcome]
     try:
         if not store.transition(
             owner,
             expected_state="dispatching",
-            new_state=outcome,
-            reason=None if outcome == "accepted" else "dispatch_result_unknown",
-            dispatch_status_code=status_code,
+            new_state=new_state,
+            reason=result.reason,
+            dispatch_status_code=result.status_code,
         ):
             return
     except Exception:
         LOGGER.error("POST 이후 상태 저장 불명. 자동 재요청하지 않습니다.")
         return
     try:
-        _update_retry_message(outbox, state, _ACCEPTED if outcome == "accepted" else _UNKNOWN)
+        _update_retry_message(outbox, state, status)
     except Exception:
         LOGGER.error("POST 이후 공유 상태 표시 실패. 잠금을 유지합니다.")
 

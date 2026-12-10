@@ -339,10 +339,16 @@ class RetryStore:
         )
 
     def make_retryable(
-        self, owner: AttemptOwner, *, next_generation: str, dispatch_status_code: int
+        self,
+        owner: AttemptOwner,
+        *,
+        next_generation: str,
+        dispatch_status_code: int | None,
+        reason: str = "dispatch_rejected",
     ) -> bool:
         _identifier(next_generation)
-        if (
+        _identifier(reason)
+        if dispatch_status_code is not None and (
             type(dispatch_status_code) is not int
             or not 100 <= dispatch_status_code <= 599
             or dispatch_status_code in {200, 204}
@@ -361,7 +367,7 @@ class RetryStore:
                 state="retryable",
                 generation=next_generation,
                 dispatch_status_code=dispatch_status_code,
-                reason="dispatch_rejected",
+                reason=reason,
             )
 
         return self._compare_and_set(

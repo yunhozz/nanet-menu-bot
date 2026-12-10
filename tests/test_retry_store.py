@@ -343,7 +343,49 @@ def test_duplicate_read_performs_no_cleanup_or_write(setup_store):
     assert [name for name, _, _ in client.calls] == ["get", "commit", "get"]
 
 
-def test_acceptance_status_cannot_be_made_retryable(setup_store):
+def test_make_retryable_accepts_none_and_reason(setup_store):
+    db, client = setup_store
+    claim(db)
+    key = store.alert_key(request().identity)
+    owner = db.claim_worker(key, attempt_id="a1", worker_id="w1")
+    assert db.transition(owner, expected_state="preparing", new_state="dispatching")
+    assert db.make_retryable(
+        owner, next_generation="g2", dispatch_status_code=None, reason="dispatch_not_sent"
+    )
+    state = decoded(client, "slack_retry_requests", key)
+    assert state["state"] == "retryable"
+    assert state["generation"] == "g2"
+    assert state["dispatch_status_code"] is None
+    assert state["reason"] == "dispatch_not_sent"
+
+
+def test_make_retryable_default_reason(setup_store):
+    db, client = setup_store
+    claim(db)
+    key = store.alert_key(request().identity)
+    owner = db.claim_worker(key, attempt_id="a1", worker_id="w1")
+    assert db.transition(owner, expected_state="preparing", new_state="dispatching")
+    assert db.make_retryable(owner, next_generation="g2", dispatch_status_code=429)
+    state = decoded(client, "slack_retry_requests", key)
+    assert state["dispatch_status_code"] == 429
+    assert state["reason"] == "dispatch_rejected"
+
+
+@pytest.mark.parametrize(
+    "status, reason", [(99, "valid"), (600, "valid"), (True, "valid"), (429, "invalid reason")]
+)
+def test_make_retryable_rejects_invalid_arguments(setup_store, status, reason):
+    db, client = setup_store
+    claim(db)
+    key = store.alert_key(request().identity)
+    owner = db.claim_worker(key, attempt_id="a1", worker_id="w1")
+    assert db.transition(owner, expected_state="preparing", new_state="dispatching")
+    with pytest.raises(ValueError):
+        db.make_retryable(owner, next_generation="g2", dispatch_status_code=status, reason=reason)
+    assert decoded(client, "slack_retry_requests", key)["state"] == "dispatching"
+
+
+def test_make_retryable_rejects_accepted_codes(setup_store):
     db, client = setup_store
     claim(db)
     key = store.alert_key(request().identity)

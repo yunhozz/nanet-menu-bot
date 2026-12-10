@@ -4,6 +4,7 @@ import os
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
+from nanet_menu import slack
 from nanet_menu.app import run
 from nanet_menu.config import RETRY_WORKFLOW_URL
 from nanet_menu.errors import DeliveryError, NanetMenuError, SlackError, confirmed_pre_send_failure
@@ -27,13 +28,33 @@ def _github_run_url() -> str | None:
     return f"{server_url}/{repository}/actions/runs/{run_id}"
 
 
+def _post_channel_alert(target: date, error: NanetMenuError) -> None:
+    token = os.environ.get("SLACK_BOT_TOKEN")
+    channel = os.environ.get("SLACK_CHANNEL_ID")
+    if not token or not channel:
+        return
+    try:
+        retry_allowed = confirmed_pre_send_failure(error)
+        payload = format_failure_alert_payload(
+            target,
+            error,
+            run_url=_github_run_url(),
+            retry_date=target if retry_allowed else None,
+            retry_allowed=retry_allowed,
+            delivery_failure=error.failure if isinstance(error, DeliveryError) else None,
+        )
+        slack.post_message_to_slack(token, channel, payload)
+    except Exception:
+        logging.error("Slack 채널 실패 알림 전송 실패")
+
+
 def _post_failure_alert(target: date, error: NanetMenuError) -> None:
     webhook_url = os.environ.get("SLACK_ALERT_WEBHOOK_URL")
     if not webhook_url:
         return
     payload = format_failure_alert_payload(
         target,
-        str(error),
+        error,
         _github_run_url(),
         RETRY_WORKFLOW_URL if confirmed_pre_send_failure(error) else None,
         retry_allowed=confirmed_pre_send_failure(error),
@@ -54,6 +75,7 @@ def main() -> int:
     except NanetMenuError as exc:
         logging.error("%s", exc)
         if not args.dry_run:
+            _post_channel_alert(target, exc)
             _post_failure_alert(target, exc)
         return 1
     return 0

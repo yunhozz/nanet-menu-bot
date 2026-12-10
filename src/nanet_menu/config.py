@@ -14,3 +14,4 @@ class Settings:
     collection_budget: float = 180.0
     retry_delays: tuple[float, ...] = (5.0, 10.0, 20.0, 30.0)
     user_agent: str = "nanet-menu-bot/0.1 (+https://github.com/)"
+    max_connect_failures: int | None = None
