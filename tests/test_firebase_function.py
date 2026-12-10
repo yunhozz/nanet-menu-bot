@@ -1,9 +1,11 @@
 import hashlib
 import hmac
 import json
+import logging
 import time
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
+from unittest.mock import Mock
 from urllib.parse import urlencode
 
 import pytest
@@ -11,7 +13,13 @@ import requests
 import responses
 
 from nanet_menu import firebase_function, formatter
-from nanet_menu.errors import MenuParseError
+from nanet_menu.errors import (
+    CollectionError,
+    DeliveryError,
+    DeliveryFailure,
+    HttpFailure,
+    MenuParseError,
+)
 
 
 def test_scheduled_function_posts_for_given_date(monkeypatch):
@@ -20,7 +28,7 @@ def test_scheduled_function_posts_for_given_date(monkeypatch):
     monkeypatch.setattr(
         firebase_function,
         "run",
-        lambda delivery_date, *, dry_run: calls.append((delivery_date, dry_run)),
+        lambda delivery_date, *, dry_run, settings=None: calls.append((delivery_date, dry_run)),
     )
 
     firebase_function._post_daily_menu(target)
@@ -47,7 +55,7 @@ def test_scheduled_function_reports_failure_and_reraises(monkeypatch):
     monkeypatch.setattr(
         firebase_function,
         "run",
-        lambda delivery_date, *, dry_run: (_ for _ in ()).throw(error),
+        lambda delivery_date, *, dry_run, settings=None: (_ for _ in ()).throw(error),
     )
     monkeypatch.setattr(
         firebase_function,
@@ -68,7 +76,7 @@ def test_scheduled_function_reports_unexpected_failure_and_reraises(monkeypatch)
     monkeypatch.setattr(
         firebase_function,
         "run",
-        lambda delivery_date, *, dry_run: (_ for _ in ()).throw(error),
+        lambda delivery_date, *, dry_run, settings=None: (_ for _ in ()).throw(error),
     )
     monkeypatch.setattr(
         firebase_function,
@@ -121,7 +129,7 @@ def test_failure_alert_error_does_not_replace_original_failure(monkeypatch):
     monkeypatch.setattr(
         firebase_function,
         "run",
-        lambda delivery_date, *, dry_run: (_ for _ in ()).throw(original_error),
+        lambda delivery_date, *, dry_run, settings=None: (_ for _ in ()).throw(original_error),
     )
     monkeypatch.setattr(
         firebase_function,
@@ -131,6 +139,163 @@ def test_failure_alert_error_does_not_replace_original_failure(monkeypatch):
 
     with pytest.raises(RuntimeError, match="원래 오류"):
         firebase_function._post_daily_menu(target)
+
+
+def test_scheduled_uses_firebase_settings(monkeypatch):
+    target = date(2026, 7, 31)
+    run = Mock()
+    monkeypatch.setattr(firebase_function, "run", run)
+
+    firebase_function._post_daily_menu(target)
+
+    run.assert_called_once()
+    assert run.call_args.args == (target,)
+    assert run.call_args.kwargs["dry_run"] is False
+    settings = run.call_args.kwargs.get("settings")
+    assert settings is not None
+    assert settings.timeout == (5.0, 30.0)
+    assert settings.max_connect_failures == 2
+
+
+@pytest.fixture
+def scheduled_fallback(monkeypatch):
+    target = date(2026, 7, 31)
+    error = DeliveryError(
+        "연결 실패", failure=DeliveryFailure(stage="prepare", pre_send_confirmed=True)
+    )
+    error.__cause__ = CollectionError("연결 실패", failure=HttpFailure(kind="connection"))
+    run = Mock(side_effect=error)
+    dispatch = Mock(return_value=firebase_function.DispatchResult("accepted", 204, None))
+    slack = Mock()
+    monkeypatch.setenv("GITHUB_ACTIONS_TOKEN", "github-token")
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "slack-token")
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "channel")
+    monkeypatch.setattr(firebase_function, "run", run)
+    monkeypatch.setattr(firebase_function, "_dispatch_workflow", dispatch)
+    monkeypatch.setattr(firebase_function, "post_message_to_slack", slack)
+    monkeypatch.setattr(
+        firebase_function,
+        "_get_retry_store",
+        lambda: pytest.fail("예약 실행 우회에서 Firestore를 호출했습니다."),
+    )
+    return SimpleNamespace(target=target, error=error, run=run, dispatch=dispatch, slack=slack)
+
+
+def test_fallback_accepted_no_post_no_raise(scheduled_fallback, caplog):
+    case = scheduled_fallback
+
+    firebase_function._post_daily_menu(case.target)
+
+    case.dispatch.assert_called_once_with("2026-07-31", "github-token")
+    case.slack.assert_not_called()
+    assert any(
+        record.levelno == logging.WARNING and "2026-07-31" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_fallback_not_created_button_note_raises(scheduled_fallback):
+    case = scheduled_fallback
+    case.dispatch.return_value = firebase_function.DispatchResult(
+        "not_created", 429, "dispatch_rate_limited"
+    )
+
+    with pytest.raises(DeliveryError) as caught:
+        firebase_function._post_daily_menu(case.target)
+
+    assert caught.value is case.error
+    case.dispatch.assert_called_once_with("2026-07-31", "github-token")
+    case.slack.assert_called_once()
+    payload = case.slack.call_args.args[2]
+    assert "자동 재시도를 시작하지 못했습니다." in payload["text"].splitlines()
+    actions = [block for block in payload["blocks"] if block["type"] == "actions"]
+    assert len(actions) == 1
+    assert actions[0]["elements"][0]["action_id"] == "retry_daily_menu"
+
+
+@pytest.mark.parametrize("outcome", ["config", "unknown", "exception"])
+def test_fallback_config_and_unknown_no_button_note_raises(scheduled_fallback, outcome):
+    case = scheduled_fallback
+    if outcome == "config":
+        case.dispatch.return_value = firebase_function.DispatchResult(
+            "config", 401, "dispatch_config_error"
+        )
+        note = "자동 재시도 설정에 문제가 있어 관리자 확인이 필요합니다."
+    else:
+        note = (
+            "자동으로 다시 보내기를 요청했지만 시작됐는지 확인하지 못했습니다. "
+            "중복 게시를 막기 위해 버튼은 없습니다. 몇 분 안에 식단이 올라오지 않으면 "
+            "관리자에게 알려 주세요."
+        )
+        if outcome == "exception":
+            case.dispatch.side_effect = RuntimeError("unexpected dispatch failure")
+        else:
+            case.dispatch.return_value = firebase_function.DispatchResult(
+                "unknown", 503, "dispatch_result_unknown"
+            )
+
+    with pytest.raises(DeliveryError) as caught:
+        firebase_function._post_daily_menu(case.target)
+
+    assert caught.value is case.error
+    case.dispatch.assert_called_once_with("2026-07-31", "github-token")
+    case.slack.assert_called_once()
+    payload = case.slack.call_args.args[2]
+    assert note in payload["text"].splitlines()
+    assert not any(block["type"] == "actions" for block in payload["blocks"])
+
+
+def test_no_token_keeps_existing_behavior(scheduled_fallback, monkeypatch):
+    case = scheduled_fallback
+    monkeypatch.delenv("GITHUB_ACTIONS_TOKEN")
+
+    with pytest.raises(DeliveryError) as caught:
+        firebase_function._post_daily_menu(case.target)
+
+    assert caught.value is case.error
+    case.dispatch.assert_not_called()
+    case.slack.assert_called_once()
+    assert any(block["type"] == "actions" for block in case.slack.call_args.args[2]["blocks"])
+
+
+@pytest.mark.parametrize("failure", ["parse", "5xx", "post"])
+def test_non_connection_failure_not_fallback(scheduled_fallback, failure):
+    case = scheduled_fallback
+    error = case.error
+    if failure == "parse":
+        error.__cause__ = MenuParseError("parse failed")
+    elif failure == "5xx":
+        error.__cause__ = CollectionError("HTTP 503", failure=HttpFailure(kind="http", status=503))
+    else:
+        error = DeliveryError("post failed", failure=DeliveryFailure(stage="post", posted_count=1))
+        error.__cause__ = case.error.__cause__
+        case.run.side_effect = error
+
+    with pytest.raises(DeliveryError) as caught:
+        firebase_function._post_daily_menu(case.target)
+
+    assert caught.value is error
+    case.dispatch.assert_not_called()
+    case.slack.assert_called_once()
+    has_button = any(block["type"] == "actions" for block in case.slack.call_args.args[2]["blocks"])
+    assert has_button is (failure != "post")
+
+
+def test_fallback_does_not_touch_firestore(scheduled_fallback):
+    case = scheduled_fallback
+    firebase_function._post_daily_menu(case.target)
+    case.dispatch.assert_called_once()
+
+
+def test_post_daily_menu_secrets_include_github_token():
+    endpoint = firebase_function.post_daily_menu.__firebase_endpoint__
+    assert {item["key"] for item in endpoint.secretEnvironmentVariables} == {
+        "SLACK_BOT_TOKEN",
+        "SLACK_CHANNEL_ID",
+        "NAVER_API_HUB_CLIENT_ID",
+        "NAVER_API_HUB_CLIENT_SECRET",
+        "GITHUB_ACTIONS_TOKEN",
+    }
 
 
 class _FakeRequest:

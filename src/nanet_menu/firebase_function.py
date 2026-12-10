@@ -20,7 +20,8 @@ from firebase_functions.options import Timezone
 from google.cloud.firestore_v1.services.firestore import FirestoreClient
 
 from nanet_menu.app import run
-from nanet_menu.errors import DeliveryError, confirmed_pre_send_failure
+from nanet_menu.config import Settings
+from nanet_menu.errors import DeliveryError, confirmed_pre_send_failure, connection_pre_send_failure
 from nanet_menu.formatter import (
     LEGACY_RETRY_HINT_TEXT,
     RETRY_HINT_BLOCK_ID,
@@ -42,6 +43,7 @@ from nanet_menu.slack import post_message_to_slack, update_message_to_slack
 LOGGER = logging.getLogger(__name__)
 SEOUL = ZoneInfo("Asia/Seoul")
 KOREAN_HOLIDAYS = holidays.KR()
+_FIREBASE_SETTINGS = Settings(timeout=(5.0, 30.0), max_connect_failures=2)
 _GITHUB_DISPATCH_URL = (
     "https://api.github.com/repos/yunhozz/nanet-menu-bot/"
     "actions/workflows/daily-menu.yml/dispatches"
@@ -52,7 +54,9 @@ _GITHUB_RUNS_URL = (
 _RETRY_ACTION_ID = "retry_daily_menu"
 
 
-def _post_failure_alert(target: date, error: Exception) -> None:
+def _post_failure_alert(
+    target: date, error: Exception, *, note: str | None = None, allow_retry: bool = True
+) -> None:
     bot_token = os.environ.get("SLACK_BOT_TOKEN")
     channel_id = os.environ.get("SLACK_CHANNEL_ID")
     if not bot_token or not channel_id:
@@ -60,15 +64,17 @@ def _post_failure_alert(target: date, error: Exception) -> None:
         return
     LOGGER.info("Slack 실패 알림 전송 시작")
     try:
+        retry_allowed = allow_retry and confirmed_pre_send_failure(error)
         post_message_to_slack(
             bot_token,
             channel_id,
             format_failure_alert_payload(
                 target,
                 error,
-                retry_date=target if confirmed_pre_send_failure(error) else None,
-                retry_allowed=confirmed_pre_send_failure(error),
+                retry_date=target if retry_allowed else None,
+                retry_allowed=retry_allowed,
                 delivery_failure=error.failure if isinstance(error, DeliveryError) else None,
+                note=note,
             ),
         )
     except Exception:
@@ -88,10 +94,44 @@ def _post_daily_menu(target: date | None = None) -> None:
         )
         return
     try:
-        run(delivery_date, dry_run=False)
+        run(delivery_date, dry_run=False, settings=_FIREBASE_SETTINGS)
     except Exception as error:
+        outcome = None
+        token = os.environ.get("GITHUB_ACTIONS_TOKEN")
+        if token and connection_pre_send_failure(error):
+            try:
+                outcome = _dispatch_workflow(delivery_date.isoformat(), token).outcome
+            except Exception:
+                outcome = "unknown"
+            if outcome == "accepted":
+                LOGGER.warning(
+                    "GitHub Actions 자동 재시도 요청이 수락되었습니다: %s", delivery_date
+                )
+                return
+
         LOGGER.exception("식단 알림 실행 실패: %s", error)
-        _post_failure_alert(delivery_date, error)
+        if outcome == "not_created":
+            _post_failure_alert(delivery_date, error, note="자동 재시도를 시작하지 못했습니다.")
+        elif outcome == "config":
+            _post_failure_alert(
+                delivery_date,
+                error,
+                note="자동 재시도 설정에 문제가 있어 관리자 확인이 필요합니다.",
+                allow_retry=False,
+            )
+        elif outcome == "unknown":
+            _post_failure_alert(
+                delivery_date,
+                error,
+                note=(
+                    "자동으로 다시 보내기를 요청했지만 시작됐는지 확인하지 못했습니다. "
+                    "중복 게시를 막기 위해 버튼은 없습니다. 몇 분 안에 식단이 올라오지 않으면 "
+                    "관리자에게 알려 주세요."
+                ),
+                allow_retry=False,
+            )
+        else:
+            _post_failure_alert(delivery_date, error)
         raise
 
 
@@ -109,6 +149,7 @@ def _post_daily_menu(target: date | None = None) -> None:
         "SLACK_CHANNEL_ID",
         "NAVER_API_HUB_CLIENT_ID",
         "NAVER_API_HUB_CLIENT_SECRET",
+        "GITHUB_ACTIONS_TOKEN",
     ],
 )
 def post_daily_menu(_event: scheduler_fn.ScheduledEvent) -> None:
