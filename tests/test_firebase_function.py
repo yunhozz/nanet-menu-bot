@@ -4,6 +4,7 @@ import json
 import logging
 import time
 from datetime import UTC, date, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import urlencode
@@ -189,10 +190,17 @@ def test_fallback_accepted_no_post_no_raise(scheduled_fallback, caplog):
 
     case.dispatch.assert_called_once_with("2026-07-31", "github-token")
     case.slack.assert_not_called()
-    assert any(
-        record.levelno == logging.WARNING and "2026-07-31" in record.getMessage()
+    warnings = [
+        record
         for record in caplog.records
-    )
+        if record.levelno == logging.WARNING and "2026-07-31" in record.getMessage()
+    ]
+    (warning,) = warnings
+    assert warning.exc_info is not None
+    assert warning.exc_info[1] is case.error
+    assert all(record.levelno < logging.ERROR for record in caplog.records)
+    assert "github-token" not in caplog.text
+    assert "slack-token" not in caplog.text
 
 
 def test_fallback_not_created_button_note_raises(scheduled_fallback):
@@ -921,7 +929,12 @@ def test_dispatch_workflow_matrix(monkeypatch, caplog, post_response, lookup_res
         lookups.append(kwargs)
         if isinstance(lookup_response, type):
             raise lookup_response("sensitive detail")
-        runs = [{"id": 123}] if lookup_response else []
+        matching_run = {
+            "id": 123,
+            "display_title": "Daily menu post 2026-07-31",
+            "conclusion": None,
+        }
+        runs = [matching_run] if lookup_response else []
         return SimpleNamespace(status_code=200, json=lambda: {"workflow_runs": runs})
 
     monkeypatch.setattr(firebase_function.requests, "post", post)
@@ -939,12 +952,10 @@ def test_dispatch_workflow_matrix(monkeypatch, caplog, post_response, lookup_res
 
 def test_dispatch_workflow_timeouts_and_lookup_params(monkeypatch, caplog):
     calls = []
+    matching_run = {"id": 123, "display_title": "Daily menu post 2026-07-31", "conclusion": None}
     replies = iter(
-        [
-            SimpleNamespace(status_code=401, json=lambda: {"workflow_runs": [{"id": 123}]}),
-            SimpleNamespace(status_code=403, json=lambda: {"workflow_runs": [{"id": 123}]}),
-            SimpleNamespace(status_code=200, json=lambda: {"workflow_runs": [{"id": 123}]}),
-        ]
+        SimpleNamespace(status_code=status, json=lambda: {"workflow_runs": [matching_run]})
+        for status in (401, 403, 200)
     )
 
     def now(tz):
@@ -1012,6 +1023,106 @@ def test_dispatch_workflow_timeouts_and_lookup_params(monkeypatch, caplog):
     assert (result.outcome, result.status_code, result.reason) == ("accepted", 503, None)
     assert "private-test-token" not in caplog.text
     assert "private-response-body" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "runs",
+    [
+        pytest.param(
+            [{"display_title": "Daily menu post 2026-08-01", "conclusion": None}], id="other-date"
+        ),
+        pytest.param(
+            [{"display_title": "Daily menu dry-run 2026-07-31", "conclusion": None}], id="dry-run"
+        ),
+        pytest.param([{"display_title": "Daily menu post today", "conclusion": None}], id="today"),
+        pytest.param([{"display_title": "Daily menu", "conclusion": None}], id="old-name"),
+        pytest.param([{"conclusion": None}], id="missing-title"),
+        pytest.param(
+            [{"display_title": "Daily menu post 2026-07-31", "conclusion": "cancelled"}],
+            id="cancelled",
+        ),
+        pytest.param(
+            [{"display_title": "Daily menu post 2026-07-31", "conclusion": "failure"}], id="failure"
+        ),
+        pytest.param([{"display_title": "Daily menu post 2026-07-31"}], id="missing-conclusion"),
+        pytest.param(
+            {"display_title": "Daily menu post 2026-07-31", "conclusion": None}, id="malformed-runs"
+        ),
+        pytest.param(["private-response-body"], id="malformed-run"),
+    ],
+)
+def test_dispatch_workflow_retries_without_matching_run(monkeypatch, caplog, runs):
+    lookup = Mock(
+        return_value=SimpleNamespace(status_code=200, json=lambda: {"workflow_runs": runs})
+    )
+    sleeps = []
+    monkeypatch.setattr(
+        firebase_function.requests, "post", lambda *a, **kw: SimpleNamespace(status_code=503)
+    )
+    monkeypatch.setattr(firebase_function.requests, "get", lookup)
+    monkeypatch.setattr(firebase_function.time, "sleep", sleeps.append)
+
+    result = firebase_function._dispatch_workflow("2026-07-31", "private-test-token")
+
+    assert result == ("unknown", 503, "dispatch_result_unknown")
+    assert lookup.call_count == 3
+    assert sleeps == [2, 3, 3]
+    assert "private-response-body" not in caplog.text
+    assert "private-test-token" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "earlier_runs, conclusion, visible_on",
+    [
+        pytest.param(
+            [{"display_title": "Daily menu post 2026-08-01", "conclusion": None}],
+            None,
+            1,
+            id="mixed-runs",
+        ),
+        pytest.param(
+            [{"display_title": "Daily menu post 2026-07-31", "conclusion": "cancelled"}],
+            None,
+            1,
+            id="cancelled-and-pending",
+        ),
+        pytest.param([], "success", 1, id="successful"),
+        pytest.param([], None, 2, id="second-lookup"),
+    ],
+)
+def test_dispatch_workflow_accepts_matching_run(monkeypatch, earlier_runs, conclusion, visible_on):
+    matching_run = {"display_title": "Daily menu post 2026-07-31", "conclusion": conclusion}
+    lookup = Mock(
+        side_effect=[SimpleNamespace(status_code=200, json=lambda: {"workflow_runs": []})]
+        * (visible_on - 1)
+        + [
+            SimpleNamespace(
+                status_code=200, json=lambda: {"workflow_runs": [*earlier_runs, matching_run]}
+            )
+        ]
+    )
+    sleeps = []
+    monkeypatch.setattr(
+        firebase_function.requests, "post", lambda *a, **kw: SimpleNamespace(status_code=503)
+    )
+    monkeypatch.setattr(firebase_function.requests, "get", lookup)
+    monkeypatch.setattr(firebase_function.time, "sleep", sleeps.append)
+
+    result = firebase_function._dispatch_workflow("2026-07-31", "test-token")
+
+    assert result == ("accepted", 503, None)
+    assert lookup.call_count == visible_on
+    assert sleeps == [2, 3][:visible_on]
+
+
+def test_daily_menu_workflow_names_runs_by_kind_and_date():
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/daily-menu.yml"
+    lines = workflow.read_text(encoding="utf-8").splitlines()
+    assert lines[:2] == [
+        "name: Daily menu",
+        "run-name: \"Daily menu ${{ inputs.dry_run && 'dry-run' || 'post' }} "
+        "${{ inputs.target_date || 'today' }}\"",
+    ]
 
 
 @pytest.mark.parametrize(

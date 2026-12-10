@@ -110,7 +110,9 @@ def _post_daily_menu(target: date | None = None) -> None:
                 outcome = "unknown"
             if outcome == "accepted":
                 LOGGER.warning(
-                    "GitHub Actions 자동 재시도 요청이 수락되었습니다: %s", delivery_date
+                    "GitHub Actions 자동 재시도 요청이 수락되었습니다: %s",
+                    delivery_date,
+                    exc_info=error,
                 )
                 return
 
@@ -366,6 +368,7 @@ def _dispatch_workflow(target_date: str, token: str) -> DispatchResult:
         "created": ">=" + (started - timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "per_page": 5,
     }
+    expected_title = f"Daily menu post {target_date}"
     for delay in (2, 3, 3):
         time.sleep(delay)
         try:
@@ -376,7 +379,16 @@ def _dispatch_workflow(target_date: str, token: str) -> DispatchResult:
                 timeout=(2, 3),
                 allow_redirects=False,
             )
-            if response.status_code == 200 and response.json().get("workflow_runs"):
+            if response.status_code != 200:
+                continue
+            runs = response.json().get("workflow_runs")
+            if isinstance(runs, list) and any(
+                isinstance(run, dict)
+                and run.get("display_title") == expected_title
+                and "conclusion" in run
+                and run["conclusion"] in (None, "success")
+                for run in runs
+            ):
                 return DispatchResult("accepted", status_code, None)
         except Exception:
             continue

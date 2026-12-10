@@ -1,4 +1,5 @@
 name: Daily menu
+run-name: "Daily menu ${{ inputs.dry_run && 'dry-run' || 'post' }} ${{ inputs.target_date || 'today' }}"
 
 on:
   workflow_dispatch:
