@@ -33,7 +33,7 @@ def _post_failure_alert(target: date, error: NanetMenuError) -> None:
         return
     payload = format_failure_alert_payload(
         target,
-        str(error),
+        error,
         _github_run_url(),
         RETRY_WORKFLOW_URL if confirmed_pre_send_failure(error) else None,
         retry_allowed=confirmed_pre_send_failure(error),

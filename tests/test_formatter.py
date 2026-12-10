@@ -1,11 +1,25 @@
 from datetime import date
+from inspect import signature
 
+import pytest
+
+from nanet_menu import formatter
+from nanet_menu.errors import (
+    CollectionError,
+    DeliveryError,
+    DeliveryFailure,
+    HttpFailure,
+    MenuParseError,
+    NanetMenuError,
+    SlackError,
+)
 from nanet_menu.formatter import (
     format_failure_alert_payload,
     format_slack_payload,
     format_slack_payloads,
 )
 from nanet_menu.models import DailyMenu, MenuSection
+from nanet_menu.retry_store import validate_retry_message
 
 
 def test_slack_message_format():
@@ -179,79 +193,241 @@ def test_external_menu_text_is_not_interpreted_as_slack_markup():
     }
 
 
-def test_failure_alert_is_plain_text_and_links_to_the_workflow_run():
-    retry_url = "https://github.com/example/nanet-menu-bot/actions/workflows/daily-menu.yml"
-    payload = format_failure_alert_payload(
-        date(2026, 7, 29),
-        "PDF에서 <!here> *식단*을 찾지 못했습니다.",
-        "https://github.com/example/nanet-menu-bot/actions/runs/1234",
-        retry_url,
-        retry_allowed=True,
+def _delivery_error(cause, *, stage="prepare", **kwargs):
+    error = DeliveryError("wrapper", failure=DeliveryFailure(stage=stage, **kwargs))
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    ("error", "summary"),
+    [
+        (
+            CollectionError("timeout", failure=HttpFailure(kind="connection")),
+            "국회도서관 사이트에 연결하지 못했습니다.",
+        ),
+        (
+            CollectionError("unavailable", failure=HttpFailure(kind="http", status=503)),
+            "국회도서관 사이트가 응답하지 않았습니다.",
+        ),
+        (
+            CollectionError("too many requests", failure=HttpFailure(kind="http", status=429)),
+            "국회도서관 사이트가 응답하지 않았습니다.",
+        ),
+        (
+            CollectionError("missing attachment"),
+            "국회도서관 사이트에서 식단 공지를 가져오지 못했습니다.",
+        ),
+        (MenuParseError("missing menu"), "오늘 식단을 공지에서 찾지 못했습니다."),
+        (
+            NanetMenuError("missing settings"),
+            "봇 설정에 문제가 있습니다. 관리자 확인이 필요합니다.",
+        ),
+        (SlackError("channel unavailable"), "Slack에 식단을 올리는 중 문제가 생겼습니다."),
+        (RuntimeError("unexpected"), "알 수 없는 오류로 식단을 보내지 못했습니다."),
+    ],
+)
+def test_describe_failure_summaries(error, summary):
+    describe_failure = getattr(formatter, "describe_failure", None)
+    assert describe_failure is not None
+    assert describe_failure(error)[0] == summary
+    assert describe_failure(_delivery_error(error))[0] == summary
+    assert describe_failure(_delivery_error(error, stage="post"))[0] == (
+        "Slack에 식단을 올리는 중 문제가 생겼습니다."
     )
 
-    assert payload["mrkdwn"] is False
-    assert "PDF에서 <!here> *식단*을 찾지 못했습니다." in payload["text"]
-    assert payload["blocks"][1] == {
-        "type": "section",
+
+@pytest.mark.parametrize(
+    ("causes", "summary"),
+    [
+        (
+            (HttpFailure(kind="connection"), HttpFailure(kind="connection")),
+            "국회도서관 사이트에 연결하지 못했습니다.",
+        ),
+        (
+            (HttpFailure(kind="http", status=429), HttpFailure(kind="http", status=503)),
+            "국회도서관 사이트가 응답하지 않았습니다.",
+        ),
+        (
+            (HttpFailure(kind="connection"), HttpFailure(kind="http", status=503)),
+            "국회도서관 사이트에서 식단 공지를 가져오지 못했습니다.",
+        ),
+    ],
+)
+def test_describe_failure_groups_collection_causes(causes, summary):
+    error = MenuParseError(
+        "no menu",
+        causes=tuple(CollectionError("request failed", failure=failure) for failure in causes),
+    )
+    describe_failure = getattr(formatter, "describe_failure", None)
+    assert describe_failure is not None
+    assert describe_failure(_delivery_error(error))[0] == summary
+
+
+def test_detail_strips_url_and_limits_150():
+    url = "https://www.nanet.go.kr/secret/path?token=hidden"
+    error = CollectionError(
+        f"HTTP 요청 실패(ConnectTimeout): {url}",
+        failure=HttpFailure(kind="connection", exception_type="ConnectTimeout", attempts=2),
+    )
+    describe_failure = getattr(formatter, "describe_failure", None)
+    assert describe_failure is not None
+    assert describe_failure(_delivery_error(error))[1] == (
+        "기술 정보: ConnectTimeout · www.nanet.go.kr · 2회 시도"
+    )
+
+    message = f"요청 주소: {url}\n" + "오류 " * 100
+    detail = describe_failure(RuntimeError(message))[1]
+    assert len(detail) == 150
+    assert detail.startswith("기술 정보: RuntimeError · 요청 주소: www.nanet.go.kr 오류")
+    assert "https://" not in detail and "token=hidden" not in detail
+    assert "\n" not in detail
+
+
+def test_header_uses_korean_date():
+    payload = format_failure_alert_payload(date(2025, 12, 10), MenuParseError("missing menu"))
+    assert payload["blocks"][0] == {
+        "type": "header",
         "text": {
             "type": "plain_text",
-            "text": "PDF에서 <!here> *식단*을 찾지 못했습니다.",
+            "text": "⚠️ 12월 10일(수) 식단 알림을 보내지 못했습니다",
+            "emoji": True,
         },
     }
+    assert payload["text"].splitlines()[0] == "⚠️ 12월 10일(수) 식단 알림을 보내지 못했습니다"
+
+
+def test_retry_button_and_hint_block_id():
+    target = date(2026, 12, 10)
+    payload = format_failure_alert_payload(
+        target, CollectionError("수집 실패"), retry_date=target, retry_allowed=True
+    )
+
+    hint = "다시 보내기를 누르면 식단을 다시 가져와 이 채널에 올립니다."
     assert payload["blocks"][2] == {
         "type": "context",
-        "elements": [
-            {
-                "type": "mrkdwn",
-                "text": "재시도 화면에서 `dry_run`을 해제하고 실행하세요.",
-            }
-        ],
+        "block_id": "nanet_retry_hint",
+        "elements": [{"type": "mrkdwn", "text": hint}],
     }
     assert payload["blocks"][3] == {
         "type": "actions",
         "elements": [
             {
                 "type": "button",
-                "text": {
-                    "type": "plain_text",
-                    "text": "식단 전송 재시도 화면 열기",
-                    "emoji": True,
-                },
-                "url": retry_url,
+                "text": {"type": "plain_text", "text": "다시 보내기", "emoji": True},
+                "action_id": "retry_daily_menu",
+                "value": "2026-12-10",
                 "style": "primary",
             }
         ],
     }
-    assert f"재시도 화면(dry_run 해제): {retry_url}" in payload["text"]
+    assert hint not in payload["text"]
 
 
-def test_failure_alert_can_offer_an_interactive_retry_for_its_date():
-    target = date(2026, 7, 29)
+def test_note_section_and_no_button():
+    target = date(2026, 12, 10)
+    note = "자동 재시도 설정에 문제가 있어 관리자 확인이 필요합니다."
+    options = {"retry_date": target, "retry_url": "https://example.test/retry", "note": note}
+    assert "note" in signature(format_failure_alert_payload).parameters
+    payload = format_failure_alert_payload(target, CollectionError("수집 실패"), **options)
+    assert [block["type"] for block in payload["blocks"]] == [
+        "header",
+        "section",
+        "section",
+        "context",
+    ]
+    assert payload["blocks"][2]["text"] == {"type": "plain_text", "text": note}
+    assert payload["text"].splitlines()[2] == note
 
+
+@pytest.mark.parametrize(
+    ("total", "count_copy"), [(3, "식단 메시지 3개 중 1개만"), (None, "식단 메시지 중 1개만")]
+)
+def test_partial_post_copy_and_tech_line(total, count_copy):
+    error = _delivery_error(
+        SlackError("post failed"),
+        stage="post",
+        posted_count=1,
+        total_count=total,
+        payload_index=2,
+        message_timestamps=("123.456",),
+        outcome_unknown=True,
+    )
+    payload = format_failure_alert_payload(
+        date(2026, 12, 10), error, delivery_failure=error.failure
+    )
+    guidance = (
+        f"{count_copy} 올라갔습니다. 중복 게시를 막기 위해 다시 보내기 버튼은 없습니다. "
+        "채널을 확인한 뒤 관리자에게 알려 주세요."
+    )
+    assert payload["blocks"][2]["text"]["text"] == guidance
+    detail = "기술 정보: SlackError · post failed · 단계 post · 위치 2 · ts 123.456"
+    assert payload["blocks"][-1] == {
+        "type": "context",
+        "elements": [{"type": "plain_text", "text": detail}],
+    }
+    assert payload["text"].splitlines()[-2:] == [guidance, detail]
+
+
+def test_outcome_unknown_copy():
+    error = _delivery_error(SlackError("timeout"), stage="post", outcome_unknown=True)
+    payload = format_failure_alert_payload(
+        date(2026, 12, 10), error, delivery_failure=error.failure
+    )
+    assert payload["blocks"][2]["text"]["text"] == (
+        "Slack 전송 결과를 확인하지 못했습니다. 채널을 확인한 뒤 관리자에게 알려 주세요."
+    )
+
+
+def test_webhook_copy():
+    run_url = "https://github.com/example/nanet-menu-bot/actions/runs/1234"
+    retry_url = "https://github.com/example/nanet-menu-bot/actions/workflows/daily-menu.yml"
+    payload = format_failure_alert_payload(
+        date(2026, 12, 10), MenuParseError("식단 조회 실패"), run_url, retry_url, retry_allowed=True
+    )
+
+    assert payload["mrkdwn"] is False
+    assert payload["blocks"][1]["text"] == {
+        "type": "plain_text",
+        "text": "오늘 식단을 공지에서 찾지 못했습니다.",
+    }
+    instructions = "실행 화면에서 dry_run 체크를 해제한 뒤 실행하세요."
+    assert payload["blocks"][2]["elements"] == [{"type": "mrkdwn", "text": instructions}]
+    button = payload["blocks"][3]["elements"][0]
+    assert button["text"]["text"] == "GitHub에서 다시 실행"
+    assert button["url"] == retry_url
+    assert "action_id" not in button
+    assert payload["blocks"][4]["elements"] == [
+        {"type": "mrkdwn", "text": f"<{run_url}|실행 기록 보기>"}
+    ]
+    assert payload["text"].splitlines()[-2:] == [
+        f"실행 기록 보기: {run_url}",
+        "기술 정보: MenuParseError · 식단 조회 실패",
+    ]
+    assert instructions not in payload["text"]
+    assert retry_url not in payload["text"]
+
+
+def test_payload_passes_validate_retry_message():
+    target = date(2026, 12, 10)
+    assert "note" in signature(format_failure_alert_payload).parameters
     payload = format_failure_alert_payload(
         target,
-        "식단 수집 실패",
+        CollectionError("수집 실패"),
+        run_url="https://example.test/run",
+        retry_url="https://example.test/retry",
         retry_date=target,
         retry_allowed=True,
+        note="가" * 3001,
     )
 
-    button = payload["blocks"][3]["elements"][0]
-    assert "url" not in button
-    assert button["action_id"] == "retry_daily_menu"
-    assert button["value"] == target.isoformat()
-
-
-def test_failure_alert_link_button_is_not_an_interactive_retry():
-    payload = format_failure_alert_payload(
-        date(2026, 7, 29),
-        "식단 수집 실패",
-        retry_url="https://github.com/example/actions/workflows/daily-menu.yml",
-        retry_allowed=True,
-    )
-
-    button = payload["blocks"][3]["elements"][0]
-    assert button["url"].startswith("https://github.com/")
-    assert "action_id" not in button
+    validate_retry_message(payload)
+    assert len(payload["blocks"]) <= 50
+    for block in payload["blocks"]:
+        if block["type"] == "header":
+            assert len(block["text"]["text"]) <= 150
+        elif block["type"] == "section":
+            assert len(block["text"]["text"]) <= 3000
 
 
 def test_large_menu_is_split_without_cutting_sections():
@@ -277,9 +453,10 @@ def test_large_menu_is_split_without_cutting_sections():
 def test_unknown_delivery_suppresses_retry_arguments():
     payload = format_failure_alert_payload(
         date(2026, 7, 29),
-        "unknown",
+        RuntimeError("unknown"),
         retry_date=date(2026, 7, 29),
         retry_url="https://example.test/retry",
     )
     assert not any(block["type"] == "actions" for block in payload["blocks"])
     assert "https://example.test/retry" not in payload["text"]
+    assert payload["blocks"][2]["text"]["text"] == "채널을 확인한 뒤 관리자에게 알려 주세요."

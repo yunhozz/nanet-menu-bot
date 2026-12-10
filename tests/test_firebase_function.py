@@ -87,6 +87,7 @@ def test_failure_alert_posts_retry_button_to_menu_channel(monkeypatch):
     error = DeliveryError(
         "식단을 찾지 못했습니다.", failure=DeliveryFailure(stage="prepare", pre_send_confirmed=True)
     )
+    error.__cause__ = MenuParseError("식단을 찾지 못했습니다.")
     sent = []
     monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test-token")
     monkeypatch.setenv("SLACK_CHANNEL_ID", "C0123456789")
@@ -99,7 +100,12 @@ def test_failure_alert_posts_retry_button_to_menu_channel(monkeypatch):
     firebase_function._post_failure_alert(target, error)
 
     assert sent[0][0:2] == ("xoxb-test-token", "C0123456789")
-    button = sent[0][2]["blocks"][3]["elements"][0]
+    blocks = sent[0][2]["blocks"]
+    assert blocks[0]["text"]["text"] == "⚠️ 7월 31일(금) 식단 알림을 보내지 못했습니다"
+    assert blocks[1]["text"]["text"] == "오늘 식단을 공지에서 찾지 못했습니다."
+    assert blocks[2]["block_id"] == "nanet_retry_hint"
+    button = blocks[3]["elements"][0]
+    assert button["text"]["text"] == "다시 보내기"
     assert button["action_id"] == "retry_daily_menu"
     assert button["value"] == target.isoformat()
     assert "url" not in button
@@ -405,7 +411,10 @@ def worker_case(monkeypatch):
     key = alert_key(identity)
     message = dict(
         format_failure_alert_payload(
-            date(2026, 7, 31), "원래 식단 오류", retry_date=date(2026, 7, 31), retry_allowed=True
+            date(2026, 7, 31),
+            MenuParseError("원래 식단 오류"),
+            retry_date=date(2026, 7, 31),
+            retry_allowed=True,
         )
     )
     unrelated = {
@@ -414,7 +423,8 @@ def worker_case(monkeypatch):
         "action_id": "unrelated",
         "value": "keep",
     }
-    message["blocks"][-1]["elements"].append(unrelated)
+    actions = next(block for block in message["blocks"] if block["type"] == "actions")
+    actions["elements"].append(unrelated)
     from datetime import UTC, datetime
 
     outbox = {
@@ -1261,8 +1271,10 @@ def test_partial_delivery_alert_shows_progress_in_blocks(monkeypatch):
         outcome_unknown=True,
     )
     firebase_function._post_failure_alert(date(2026, 7, 31), DeliveryError("lost", failure=failure))
-    blocks = str(sent[0]["blocks"])
-    assert "1/3" in blocks
-    assert "2" in blocks and "123.456" in blocks
-    assert "불명" in blocks and "채널" in blocks and "로그" in blocks
-    assert not any(block["type"] == "actions" for block in sent[0]["blocks"])
+    blocks = sent[0]["blocks"]
+    assert blocks[2]["text"]["text"] == (
+        "식단 메시지 3개 중 1개만 올라갔습니다. 중복 게시를 막기 위해 다시 보내기 버튼은 없습니다. "
+        "채널을 확인한 뒤 관리자에게 알려 주세요."
+    )
+    assert blocks[-1]["elements"][0]["text"].endswith("단계 post · 위치 2 · ts 123.456")
+    assert not any(block["type"] == "actions" for block in blocks)

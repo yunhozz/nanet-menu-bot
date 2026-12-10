@@ -57,7 +57,7 @@ def _post_failure_alert(target: date, error: Exception) -> None:
             channel_id,
             format_failure_alert_payload(
                 target,
-                str(error),
+                error,
                 retry_date=target if confirmed_pre_send_failure(error) else None,
                 retry_allowed=confirmed_pre_send_failure(error),
                 delivery_failure=error.failure if isinstance(error, DeliveryError) else None,

@@ -31,9 +31,13 @@ def test_failed_send_posts_alert_to_separate_webhook(monkeypatch):
     assert __main__.main() == 1
     assert sent[0][0] == alert_webhook
     assert sent[0][1]["mrkdwn"] is False
-    assert "2026-07-29" in sent[0][1]["text"]
-    assert "식단을 찾지 못했습니다." in sent[0][1]["text"]
-    assert "https://github.com/example/nanet-menu-bot/actions/runs/1234" in sent[0][1]["text"]
+    assert sent[0][1]["text"].splitlines()[:2] == [
+        "⚠️ 7월 29일(수) 식단 알림을 보내지 못했습니다",
+        "오늘 식단을 공지에서 찾지 못했습니다.",
+    ]
+    assert sent[0][1]["blocks"][-2]["elements"][0]["text"] == (
+        "<https://github.com/example/nanet-menu-bot/actions/runs/1234|실행 기록 보기>"
+    )
 
 
 def test_failed_dry_run_does_not_post_alert(monkeypatch):
@@ -77,7 +81,10 @@ def test_cli_retry_link_requires_confirmed_pre_send_failure(monkeypatch):
         DeliveryError("prepare", failure=DeliveryFailure(stage="prepare", pre_send_confirmed=True)),
     )
     assert not any(block["type"] == "actions" for block in sent[0]["blocks"])
-    assert any(block["type"] == "actions" for block in sent[1]["blocks"])
+    assert sent[0]["blocks"][1]["text"]["text"] == "오늘 식단을 공지에서 찾지 못했습니다."
+    blocks = sent[1]["blocks"]
+    assert blocks[2]["elements"][0]["text"] == "실행 화면에서 dry_run 체크를 해제한 뒤 실행하세요."
+    assert blocks[3]["elements"][0]["text"]["text"] == "GitHub에서 다시 실행"
 
 
 def test_cli_unknown_delivery_shows_guidance_in_blocks(monkeypatch):
@@ -88,7 +95,8 @@ def test_cli_unknown_delivery_shows_guidance_in_blocks(monkeypatch):
     monkeypatch.setattr(__main__, "post_to_slack", lambda url, payload: sent.append(payload))
     failure = DeliveryFailure(stage="post", total_count=2, payload_index=1, outcome_unknown=True)
     __main__._post_failure_alert(date(2026, 7, 29), DeliveryError("lost", failure=failure))
-    blocks = str(sent[0]["blocks"])
-    assert "0/2" in blocks and "불명" in blocks
-    assert "채널" in blocks and "로그" in blocks
-    assert not any(block["type"] == "actions" for block in sent[0]["blocks"])
+    blocks = sent[0]["blocks"]
+    assert blocks[2]["text"]["text"] == (
+        "Slack 전송 결과를 확인하지 못했습니다. 채널을 확인한 뒤 관리자에게 알려 주세요."
+    )
+    assert not any(block["type"] == "actions" for block in blocks)
