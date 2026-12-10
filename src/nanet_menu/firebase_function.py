@@ -9,7 +9,7 @@ from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from typing import Any, Literal, NamedTuple
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -52,6 +52,11 @@ _GITHUB_RUNS_URL = (
     "https://api.github.com/repos/yunhozz/nanet-menu-bot/actions/workflows/daily-menu.yml/runs"
 )
 _RETRY_ACTION_ID = "retry_daily_menu"
+_RETRY_EPHEMERAL_MESSAGES = {
+    "duplicate": "이미 다시 보내는 중입니다. 잠시만 기다려 주세요.",
+    "stale": "지난 버튼입니다. 메시지의 최신 버튼을 눌러 주세요.",
+    "blocked": "이 알림은 더 이상 다시 보낼 수 없습니다. 관리자에게 알려 주세요.",
+}
 
 
 def _post_failure_alert(
@@ -193,6 +198,26 @@ def _parse_retry_value(value: str) -> tuple[str, str]:
     return value, generation
 
 
+def _send_ephemeral(response_url: str, text: str, *, entered_at: float) -> None:
+    try:
+        parsed_url = urlsplit(response_url)
+        if parsed_url.scheme != "https" or parsed_url.hostname != "hooks.slack.com":
+            return
+
+        remaining = 2.5 - (time.monotonic() - entered_at)
+        if remaining < 0.3:
+            return
+        requests.post(
+            response_url,
+            json={"response_type": "ephemeral", "replace_original": False, "text": text},
+            timeout=(min(0.5, remaining), min(0.8, remaining)),
+            allow_redirects=False,
+        )
+    except Exception:
+        # URL이 HTTP 예외에 포함될 수 있으므로 기록하지 않는다.
+        pass
+
+
 @https_fn.on_request(
     region="asia-northeast3",
     timeout_sec=10,
@@ -268,9 +293,10 @@ def retry_daily_menu(request: https_fn.Request) -> https_fn.Response:
     except (ValueError, TypeError):
         return https_fn.Response("Invalid retry message or date", status=400)
 
+    response_url = payload.get("response_url")
     attempt_id = uuid4().hex
     try:
-        _get_retry_store().claim_and_enqueue(
+        result = _get_retry_store().claim_and_enqueue(
             retry_request,
             attempt_id=attempt_id,
             deadline=entered_at + FIRESTORE_BUDGET,
@@ -278,6 +304,12 @@ def retry_daily_menu(request: https_fn.Request) -> https_fn.Response:
     except Exception:
         # 원본 interaction/secret/SDK 예외 본문은 기록하지 않는다.
         LOGGER.error("재전송 durable handoff 저장 실패 또는 결과 불명. 수동 확인이 필요합니다.")
+        notice = "요청을 저장하지 못했습니다. 잠시 후 다시 눌러 주세요."
+    else:
+        notice = _RETRY_EPHEMERAL_MESSAGES.get(result.outcome)
+
+    if notice is not None and isinstance(response_url, str):
+        _send_ephemeral(response_url, notice, entered_at=entered_at)
     return https_fn.Response("", status=200)
 
 

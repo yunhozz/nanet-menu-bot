@@ -20,6 +20,7 @@ from nanet_menu.errors import (
     HttpFailure,
     MenuParseError,
 )
+from nanet_menu.retry_store import ClaimResult, RetryStoreError
 
 
 def test_scheduled_function_posts_for_given_date(monkeypatch):
@@ -475,6 +476,122 @@ def test_valid_retry_paths_ack_without_external_calls(monkeypatch, outcome):
     )
     assert response.status_code == 200 and response.get_data() == b""
     assert len(responses.calls) == 0
+
+
+_SLACK_RESPONSE_URL = "https://hooks.slack.com/actions/test-response-token"
+
+
+@pytest.fixture
+def ephemeral_click(monkeypatch):
+    _set_retry_secrets(monkeypatch)
+    enqueue = Mock(return_value=ClaimResult("duplicate"))
+    get_store = Mock(return_value=SimpleNamespace(claim_and_enqueue=enqueue))
+    post = Mock()
+    monkeypatch.setattr(firebase_function, "_get_retry_store", get_store)
+    monkeypatch.setattr(firebase_function.requests, "post", post)
+    monkeypatch.setattr(
+        firebase_function, "time", SimpleNamespace(monotonic=lambda: 0.0, time=time.time)
+    )
+
+    def click(response_url=_SLACK_RESPONSE_URL):
+        payload = _retry_payload()
+        payload["response_url"] = response_url
+        response = firebase_function.retry_daily_menu(
+            _signed_slack_request(payload, "slack-signing-secret")
+        )
+        assert response.status_code == 200
+        assert response.get_data() == b""
+
+    return click, get_store, enqueue, post
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_text"),
+    [
+        ("duplicate", "이미 다시 보내는 중입니다. 잠시만 기다려 주세요."),
+        ("stale", "지난 버튼입니다. 메시지의 최신 버튼을 눌러 주세요."),
+        ("blocked", "이 알림은 더 이상 다시 보낼 수 없습니다. 관리자에게 알려 주세요."),
+        ("save_error", "요청을 저장하지 못했습니다. 잠시 후 다시 눌러 주세요."),
+        ("store_unavailable", "요청을 저장하지 못했습니다. 잠시 후 다시 눌러 주세요."),
+    ],
+)
+def test_ephemeral_copy_per_outcome(ephemeral_click, outcome, expected_text):
+    click, get_store, enqueue, post = ephemeral_click
+    if outcome == "save_error":
+        enqueue.side_effect = RetryStoreError(_SLACK_RESPONSE_URL)
+    elif outcome == "store_unavailable":
+        get_store.side_effect = RuntimeError("store unavailable")
+    else:
+        enqueue.return_value = ClaimResult(outcome)
+
+    click()
+
+    post.assert_called_once_with(
+        _SLACK_RESPONSE_URL,
+        json={"response_type": "ephemeral", "replace_original": False, "text": expected_text},
+        timeout=(0.5, 0.8),
+        allow_redirects=False,
+    )
+
+
+def test_ephemeral_not_sent_on_claimed(ephemeral_click):
+    click, _, enqueue, post = ephemeral_click
+    enqueue.return_value = ClaimResult("claimed")
+
+    click()
+
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "response_url",
+    [
+        "http://hooks.slack.com/actions/test",
+        "https://example.com/actions/test",
+        "https://hooks.slack.com.evil.com/actions/test",
+        "secret-response-url",
+        "https://[hooks.slack.com/actions/test",
+        None,
+    ],
+)
+def test_ephemeral_host_restriction(ephemeral_click, response_url):
+    click, _, _, post = ephemeral_click
+
+    click(response_url)
+
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize(("elapsed", "expected_timeout"), [(2.21, None), (1.9, (0.5, 0.6))])
+def test_ephemeral_budget(ephemeral_click, monkeypatch, elapsed, expected_timeout):
+    click, _, enqueue, post = ephemeral_click
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(firebase_function.time, "monotonic", clock)
+
+    def enqueue_after_delay(*args, **kwargs):
+        clock.return_value = elapsed
+        return ClaimResult("duplicate")
+
+    enqueue.side_effect = enqueue_after_delay
+
+    click()
+
+    if expected_timeout is None:
+        post.assert_not_called()
+    else:
+        post.assert_called_once()
+        assert post.call_args.kwargs["timeout"] == pytest.approx(expected_timeout)
+
+
+def test_ephemeral_failure_still_empty_200(ephemeral_click, caplog):
+    click, _, _, post = ephemeral_click
+    post.side_effect = requests.Timeout(_SLACK_RESPONSE_URL)
+
+    with caplog.at_level(logging.DEBUG):
+        click()
+
+    post.assert_called_once()
+    assert _SLACK_RESPONSE_URL not in caplog.text
 
 
 def test_generation_payload_is_normalized_and_deadline_starts_at_handler_entry(monkeypatch):
