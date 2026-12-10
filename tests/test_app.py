@@ -2,14 +2,24 @@ from datetime import date
 
 import pytest
 
-from nanet_menu import app
-from nanet_menu.errors import NanetMenuError
+from nanet_menu import app, errors
+from nanet_menu.config import Settings
+from nanet_menu.errors import (
+    CollectionError,
+    DeliveryError,
+    DeliveryFailure,
+    HttpFailure,
+    MenuParseError,
+    NanetMenuError,
+)
 from nanet_menu.models import Attachment, MenuSection, Notice
 
 
 def test_dry_run_does_not_call_slack(monkeypatch, capsys):
     payload = {"text": "menu message", "mrkdwn": False, "blocks": []}
-    monkeypatch.setattr(app, "build_messages", lambda target, image_search=None: [payload])
+    monkeypatch.setattr(
+        app, "build_messages", lambda target, image_search=None, *, collector=None: [payload]
+    )
     monkeypatch.delenv("NAVER_API_HUB_CLIENT_ID", raising=False)
     monkeypatch.delenv("NAVER_API_HUB_CLIENT_SECRET", raising=False)
 
@@ -33,7 +43,7 @@ def test_send_requires_slack_api_environment(monkeypatch, missing_name, message)
     monkeypatch.setattr(
         app,
         "build_messages",
-        lambda target, image_search=None: [
+        lambda target, image_search=None, *, collector=None: [
             {
                 "text": "menu message",
                 "mrkdwn": False,
@@ -64,7 +74,9 @@ def test_large_menu_posts_each_split_payload(monkeypatch):
         {"text": "menu 1/2", "mrkdwn": False, "blocks": []},
         {"text": "menu 2/2", "mrkdwn": False, "blocks": []},
     ]
-    monkeypatch.setattr(app, "build_messages", lambda target, image_search=None: payloads)
+    monkeypatch.setattr(
+        app, "build_messages", lambda target, image_search=None, *, collector=None: payloads
+    )
     monkeypatch.setenv("NAVER_API_HUB_CLIENT_ID", "client-id")
     monkeypatch.setenv("NAVER_API_HUB_CLIENT_SECRET", "client-secret")
     monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test-token")
@@ -184,6 +196,68 @@ def test_partial_post_stops_and_preserves_progress(monkeypatch):
     assert caught.value.failure.message_timestamps == ("123.456",)
     assert caught.value.failure.payload_index == 2
     assert caught.value.failure.outcome_unknown
+
+
+def test_run_passes_settings_to_collector(monkeypatch):
+    target = date(2026, 7, 29)
+    settings = Settings(timeout=(5.0, 30.0))
+    monkeypatch.delenv("NAVER_API_HUB_CLIENT_ID", raising=False)
+    monkeypatch.delenv("NAVER_API_HUB_CLIENT_SECRET", raising=False)
+
+    def build_messages(actual_target, *, collector, image_search):
+        assert actual_target == target
+        assert isinstance(collector, app.NanetCollector)
+        assert collector.settings is settings
+        assert image_search is None
+        return [{"text": "menu", "mrkdwn": False, "blocks": []}]
+
+    monkeypatch.setattr(app, "build_messages", build_messages)
+
+    assert app.run(target, dry_run=True, settings=settings) == "menu"
+
+
+@pytest.mark.parametrize(
+    ("cause_kinds", "delivery_failure", "expected"),
+    [
+        pytest.param("connection", DeliveryFailure("prepare", True), True, id="connection"),
+        pytest.param("http", DeliveryFailure("prepare", True), False, id="http-503"),
+        pytest.param(
+            ("connection", "connection"),
+            DeliveryFailure("prepare", True),
+            True,
+            id="all-connection",
+        ),
+        pytest.param(("connection", "http"), DeliveryFailure("prepare", True), False, id="mixed"),
+        pytest.param((), DeliveryFailure("prepare", True), False, id="empty"),
+        pytest.param("connection", DeliveryFailure("post", True), False, id="post"),
+        pytest.param("connection", DeliveryFailure("prepare"), False, id="unconfirmed"),
+        pytest.param(
+            "connection", DeliveryFailure("prepare", True, posted_count=1), False, id="posted"
+        ),
+        pytest.param("connection", None, False, id="non-delivery"),
+        pytest.param(None, DeliveryFailure("prepare", True), False, id="no-http-failure"),
+    ],
+)
+def test_connection_pre_send_failure_matrix(cause_kinds, delivery_failure, expected):
+    def collection_error(kind):
+        failure = HttpFailure(kind=kind, status=503 if kind == "http" else None) if kind else None
+        return CollectionError("collection failed", failure=failure)
+
+    if isinstance(cause_kinds, tuple):
+        cause = MenuParseError(
+            "parse failed", causes=tuple(collection_error(kind) for kind in cause_kinds)
+        )
+    else:
+        cause = collection_error(cause_kinds)
+
+    error = (
+        DeliveryError("delivery failed", failure=delivery_failure)
+        if delivery_failure is not None
+        else RuntimeError("unrelated")
+    )
+    error.__cause__ = cause
+
+    assert errors.connection_pre_send_failure(error) is expected
 
 
 def test_pin_failure_preserves_posted_timestamp(monkeypatch):

@@ -5,6 +5,7 @@ import requests
 import responses
 
 from nanet_menu.collector import NanetCollector, parse_detail_attachment, parse_notice_list
+from nanet_menu.config import Settings
 from nanet_menu.errors import CollectionError
 from nanet_menu.models import Attachment
 
@@ -192,3 +193,101 @@ def test_remaining_budget_caps_next_request_timeout(monkeypatch):
     clock[0] = 175.0
     collector._get("https://example.test/two")
     assert calls == [(10.0, 30.0), (5.0, 5.0)]
+
+
+@pytest.fixture
+def retry_sleeps(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("nanet_menu.collector.time.sleep", sleeps.append)
+    monkeypatch.setattr("nanet_menu.collector.time.monotonic", lambda: 0.0)
+    return sleeps
+
+
+@responses.activate
+def test_stops_after_consecutive_connect_failures(retry_sleeps):
+    url = "https://example.test/notices"
+    responses.get(url, body=requests.ConnectionError())
+    responses.get(url, body=requests.ConnectTimeout())
+    collector = NanetCollector(Settings(max_connect_failures=2))
+
+    with pytest.raises(CollectionError) as caught:
+        collector._get(url)
+
+    assert str(caught.value) == f"HTTP 요청 실패(ConnectTimeout): {url}"
+    assert caught.value.failure.kind == "connection"
+    assert caught.value.failure.attempts == 2
+    assert len(responses.calls) == 2
+    assert retry_sleeps == [5.0]
+
+
+@pytest.mark.parametrize("status", [500, 429])
+@responses.activate
+def test_read_timeout_and_5xx_not_counted(retry_sleeps, status):
+    url = "https://example.test/notices"
+    responses.get(url, body=requests.ConnectionError())
+    responses.get(url, body=requests.ReadTimeout())
+    responses.get(url, body=requests.ConnectionError())
+    responses.get(url, status=status)
+    responses.get(url, body=requests.ConnectionError())
+    collector = NanetCollector(Settings(max_connect_failures=2))
+
+    with pytest.raises(CollectionError) as caught:
+        collector._get(url)
+
+    assert caught.value.failure.attempts == 5
+    assert retry_sleeps == [5.0, 10.0, 20.0, 30.0]
+
+
+@pytest.mark.parametrize("status", [200, 404])
+@responses.activate
+def test_success_resets_connect_counter(retry_sleeps, status):
+    first = "https://example.test/first"
+    second = "https://example.test/second"
+    responses.get(first, body=requests.ConnectionError())
+    responses.get(first, status=status)
+    responses.get(second, body=requests.ConnectionError())
+    collector = NanetCollector(Settings(max_connect_failures=2))
+
+    if status == 200:
+        assert collector._get(first).status_code == 200
+    else:
+        with pytest.raises(CollectionError, match="HTTP 404"):
+            collector._get(first)
+    with pytest.raises(CollectionError) as caught:
+        collector._get(second)
+
+    assert caught.value.failure.attempts == 2
+    assert retry_sleeps == [5.0, 5.0]
+
+
+@responses.activate
+def test_counter_spans_get_calls(retry_sleeps):
+    first = "https://example.test/first"
+    second = "https://example.test/second"
+    responses.get(first, body=requests.ConnectionError())
+    responses.get(second, body=requests.ConnectionError())
+    collector = NanetCollector(Settings(max_connect_failures=6))
+
+    with pytest.raises(CollectionError) as first_error:
+        collector._get(first)
+    with pytest.raises(CollectionError) as second_error:
+        collector._get(second)
+
+    assert first_error.value.failure.attempts == 5
+    assert second_error.value.failure.attempts == 1
+    assert len(responses.calls) == 6
+    assert retry_sleeps == [5.0, 10.0, 20.0, 30.0]
+
+
+@responses.activate
+def test_none_keeps_five_attempts(retry_sleeps):
+    url = "https://example.test/notices"
+    responses.get(url, body=requests.ConnectionError())
+
+    with pytest.raises(CollectionError) as caught:
+        NanetCollector(Settings(max_connect_failures=None))._get(url)
+
+    assert Settings().max_connect_failures is None
+    assert caught.value.failure.attempts == 5
+    assert len(responses.calls) == 5
+    assert retry_sleeps == [5.0, 10.0, 20.0, 30.0]

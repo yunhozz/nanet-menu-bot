@@ -3,6 +3,7 @@ import os
 from datetime import date
 
 from nanet_menu.collector import NanetCollector
+from nanet_menu.config import Settings
 from nanet_menu.date_range import order_notice_candidates
 from nanet_menu.errors import (
     CollectionError,
@@ -68,7 +69,7 @@ def build_messages(
     )
 
 
-def run(target: date, *, dry_run: bool) -> str:
+def run(target: date, *, dry_run: bool, settings: Settings | None = None) -> str:
     try:
         client_id = os.environ.get("NAVER_API_HUB_CLIENT_ID")
         client_secret = os.environ.get("NAVER_API_HUB_CLIENT_SECRET")
@@ -82,7 +83,9 @@ def run(target: date, *, dry_run: bool) -> str:
                 "NAVER_API_HUB_CLIENT_SECRET 환경변수가 없습니다."
             )
         image_search = NaverImageSearch(client_id, client_secret) if client_id else None
-        payloads = build_messages(target, image_search=image_search)
+        payloads = build_messages(
+            target, collector=NanetCollector(settings), image_search=image_search
+        )
         text = "\n\n".join(payload["text"] for payload in payloads)
         if dry_run:
             print(text)

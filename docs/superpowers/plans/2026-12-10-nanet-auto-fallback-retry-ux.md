@@ -31,7 +31,8 @@
   - 합니다체로 쓰고, 날짜는 `M월 D일(요일)`로 쓴다.
   - 기술 정보는 맨 아래 한 줄로 둔다. URL은 host로 바꾸고 150자로 자른다.
 - 테스트에서는 HTTP, 시간(`time.sleep`, `time.monotonic`), 외부 서비스를 모의로 처리한다.
-- 작업마다 `pytest`(기본 마커 제외)가 녹색이어야 한다. 작업 경계에서 깨지는 기존 테스트는 그 작업의 allowedPaths 안에서 고친다.
+- 작업 경계에서 깨지는 기존 테스트는 그 작업의 allowedPaths 안에서 고친다.
+- 작업별 Tester(task mode)는 그 작업의 관련 테스트 파일과 ruff만 실행한다. 전체 `pytest`는 최종 검증(V1)에서 실행한다(rev 2).
 
 ---
 
@@ -103,18 +104,17 @@
 **수용 기준:**
 - 위 테스트가 통과한다.
 - 기본 Settings의 기존 테스트가 수정 없이 통과한다.
-- `pytest`가 녹색이다.
+- 필수 확인(관련 테스트, ruff)이 녹색이다.
 
 **관련 테스트:**
 - test_collector: 재시도와 예산
 - test_app: run과 원인 집계
 - test_main: CLI 회귀
 
-**필수 확인(Tester):**
-- `pytest tests/test_collector.py tests/test_app.py tests/test_main.py`
-- `pytest`
-- `ruff check src/nanet_menu tests`
-- `ruff format --check src/nanet_menu tests`
+**필수 확인(Tester, task mode):**
+- `.venv/bin/pytest tests/test_collector.py tests/test_app.py tests/test_main.py`
+- `.venv/bin/ruff check .`
+- `.venv/bin/ruff format --check .`
 
 ---
 
@@ -219,12 +219,12 @@
 - 예외 원문과 전체 URL이 본문에 노출되지 않는다.
 - hint `block_id`가 붙는다.
 - `validate_retry_message`를 통과한다.
-- `pytest`가 녹색이다.
+- 필수 확인(관련 테스트, ruff)이 녹색이다.
 
-**필수 확인(Tester):**
-- 위 세 테스트 파일
-- `pytest`
-- ruff 두 명령
+**필수 확인(Tester, task mode):**
+- `.venv/bin/pytest tests/test_formatter.py tests/test_firebase_function.py tests/test_main.py`
+- `.venv/bin/ruff check .`
+- `.venv/bin/ruff format --check .`
 
 ---
 
@@ -342,13 +342,13 @@
 - not_created면 버튼이 복원된다.
 - 버튼을 지울 때 hint도 지워진다.
 - 저장 필드는 바뀌지 않는다.
-- `pytest`가 녹색이다.
+- 필수 확인(관련 테스트, ruff)이 녹색이다.
 
-**필수 확인(Tester):**
-- 위 두 테스트 파일
-- `pytest`
-- ruff 두 명령
-- V3(환경이 있을 때)
+**필수 확인(Tester, task mode):**
+- `.venv/bin/pytest tests/test_firebase_function.py tests/test_retry_store.py`
+- `.venv/bin/ruff check .`
+- `.venv/bin/ruff format --check .`
+- V3는 최종 검증에서 수행
 
 ---
 
@@ -408,12 +408,12 @@
 - 토큰이 없으면 기존 동작이다.
 - 우회는 Firestore를 호출하지 않는다.
 - secrets에 토큰이 추가된다.
-- `pytest`가 녹색이다.
+- 필수 확인(관련 테스트, ruff)이 녹색이다.
 
-**필수 확인(Tester):**
-- `pytest tests/test_firebase_function.py`
-- `pytest`
-- ruff 두 명령
+**필수 확인(Tester, task mode):**
+- `.venv/bin/pytest tests/test_firebase_function.py`
+- `.venv/bin/ruff check .`
+- `.venv/bin/ruff format --check .`
 
 ---
 
@@ -457,10 +457,10 @@
 - 결과별 문구, host 제한, 2.5초 예산, 빈 200이 테스트로 고정된다.
 - 기존 response_url 비노출 단언(L193, L330-332, L746)이 유지된다.
 
-**필수 확인(Tester):**
-- `pytest tests/test_firebase_function.py`
-- `pytest`
-- ruff 두 명령
+**필수 확인(Tester, task mode):**
+- `.venv/bin/pytest tests/test_firebase_function.py`
+- `.venv/bin/ruff check .`
+- `.venv/bin/ruff format --check .`
 
 ---
 
@@ -503,10 +503,10 @@
 - 버튼 유무, 토큰이 없을 때 생략, dry-run에서 알림 없음, 웹훅 유지가 테스트로 고정된다.
 - README에 위 주제가 모두 들어간다.
 
-**필수 확인(Tester):**
-- `pytest tests/test_main.py`
-- `pytest`
-- ruff 두 명령
+**필수 확인(Tester, task mode):**
+- `.venv/bin/pytest tests/test_main.py`
+- `.venv/bin/ruff check .`
+- `.venv/bin/ruff format --check .`
 
 ---
 
@@ -547,6 +547,12 @@
 | J-P11 | `_dispatch_workflow`에서 예상하지 못한 예외가 나면 우회 쪽에서는 unknown으로 본다 |
 | J-P12 | 채널 알림을 웹훅보다 먼저 보내고, 서로의 실패를 격리한다 |
 | J-P13 | 작업은 6개로 나누고, Firebase Settings 연결은 T4에서 한다 |
+
+## 개정 이력
+
+| 버전 | 일자 | 내용 | 승인 |
+|---|---|---|---|
+| 2 | 2026-12-10 | 작업별 필수 확인을 ARC task mode 범위(관련 테스트 + ruff)로 축소하고, 전체 pytest는 최종 검증에서만 실행 | user:plan-revision-2:2026-12-10 |
 
 ## 진행 기록
 

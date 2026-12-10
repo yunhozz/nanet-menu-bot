@@ -34,6 +34,7 @@ class NanetCollector:
         self.session = session or requests.Session()
         self._started_at: float | None = None
         self._last_failure: HttpFailure | None = None
+        self._consecutive_connect_failures = 0
         self.session.headers.update(
             {
                 "User-Agent": self.settings.user_agent,
@@ -59,6 +60,7 @@ class NanetCollector:
 
     def _get(self, url: str, *, referer: str | None = None) -> requests.Response:
         headers = {"Referer": referer} if referer else None
+        max_connect_failures = self.settings.max_connect_failures
         if self._started_at is None:
             self._started_at = time.monotonic()
         self._last_failure = None
@@ -68,12 +70,22 @@ class NanetCollector:
             timeout = tuple(min(value, remaining) for value in self.settings.timeout)
             try:
                 response = self.session.get(url, headers=headers, timeout=timeout)
+                self._consecutive_connect_failures = 0
                 if response.status_code == 429 or response.status_code >= 500:
                     response.raise_for_status()
                 response.raise_for_status()
                 return response
             except requests.RequestException as exc:
                 status = exc.response.status_code if exc.response is not None else None
+                reached_connect_limit = False
+                if status is None and isinstance(exc, requests.ConnectionError):
+                    self._consecutive_connect_failures += 1
+                    reached_connect_limit = (
+                        max_connect_failures is not None
+                        and self._consecutive_connect_failures >= max_connect_failures
+                    )
+                else:
+                    self._consecutive_connect_failures = 0
                 retryable = isinstance(exc, (requests.Timeout, requests.ConnectionError)) or (
                     status == 429 or (status is not None and status >= 500)
                 )
@@ -85,7 +97,7 @@ class NanetCollector:
                     elapsed=time.monotonic() - self._started_at,
                 )
                 self._last_failure = failure
-                if not retryable or attempt == _MAX_HTTP_ATTEMPTS:
+                if reached_connect_limit or not retryable or attempt == _MAX_HTTP_ATTEMPTS:
                     detail = f"HTTP {status}" if status is not None else type(exc).__name__
                     raise CollectionError(
                         f"HTTP 요청 실패({detail}): {url}", failure=failure
