@@ -147,7 +147,6 @@ def _post_daily_menu(target: date | None = None) -> None:
     timezone=Timezone("Asia/Seoul"),
     region="asia-northeast3",
     timeout_sec=300,
-    min_instances=1,
     max_instances=1,
     concurrency=1,
     retry_count=0,

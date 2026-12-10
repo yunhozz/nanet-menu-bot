@@ -1846,8 +1846,11 @@ def test_unknown_failure_alert_has_no_retry_button(monkeypatch):
 
 
 def test_scheduled_endpoint_preserves_configuration():
+    from firebase_functions.options import RESET_VALUE
+
     endpoint = firebase_function.post_daily_menu.__firebase_endpoint__
-    assert (endpoint.minInstances, endpoint.maxInstances, endpoint.concurrency) == (1, 1, 1)
+    assert isinstance(endpoint.minInstances, type(RESET_VALUE))
+    assert (endpoint.maxInstances, endpoint.concurrency) == (1, 1)
     assert endpoint.timeoutSeconds == 300
     assert endpoint.scheduleTrigger["schedule"] == "0 10 * * 1-5"
     assert endpoint.scheduleTrigger["timeZone"] == "Asia/Seoul"
