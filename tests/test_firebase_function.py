@@ -2,13 +2,15 @@ import hashlib
 import hmac
 import json
 import time
-from datetime import date
+from datetime import UTC, date, datetime
+from types import SimpleNamespace
 from urllib.parse import urlencode
 
 import pytest
+import requests
 import responses
 
-from nanet_menu import firebase_function
+from nanet_menu import firebase_function, formatter
 from nanet_menu.errors import MenuParseError
 
 
@@ -400,7 +402,6 @@ def test_runtime_store_is_lazy_cached_and_requires_explicit_project(monkeypatch)
 @pytest.fixture
 def worker_case(monkeypatch):
     from copy import deepcopy
-    from types import SimpleNamespace
 
     from nanet_menu.formatter import format_failure_alert_payload
     from nanet_menu.retry_store import AttemptOwner, RetryIdentity, RetryStoreError, alert_key
@@ -425,8 +426,6 @@ def worker_case(monkeypatch):
     }
     actions = next(block for block in message["blocks"] if block["type"] == "actions")
     actions["elements"].append(unrelated)
-    from datetime import UTC, datetime
-
     outbox = {
         "created_at": datetime.now(UTC),
         "schema_version": 1,
@@ -477,7 +476,7 @@ def worker_case(monkeypatch):
             self.current.update(state=new_state, **kwargs)
             return True
 
-        def make_retryable(self, owner, *, next_generation, dispatch_status_code):
+        def make_retryable(self, owner, *, next_generation, dispatch_status_code, reason):
             calls.append("retryable_commit")
             if self.failure == "retryable":
                 raise RetryStoreError("unknown generation")
@@ -489,6 +488,7 @@ def worker_case(monkeypatch):
                 state="retryable",
                 generation=next_generation,
                 dispatch_status_code=dispatch_status_code,
+                reason=reason,
             )
             return True
 
@@ -532,6 +532,10 @@ def worker_case(monkeypatch):
     )
     monkeypatch.setattr(firebase_function, "update_message_to_slack", update)
     monkeypatch.setattr(firebase_function.requests, "post", post)
+    monkeypatch.setattr(
+        firebase_function.requests, "get", lambda *a, **kw: SimpleNamespace(status_code=404)
+    )
+    monkeypatch.setattr(firebase_function.time, "sleep", lambda seconds: None)
     return SimpleNamespace(
         db=db,
         calls=calls,
@@ -560,7 +564,7 @@ def test_duplicate_worker_delivery_dispatches_once_in_correct_order(worker_case,
     assert case.posts[0]["headers"]["Authorization"] == "Bearer github-actions-token"
     progress = case.updates[0]
     assert "원래 식단 오류" in json.dumps(progress, ensure_ascii=False)
-    assert "식단 재전송 중" in json.dumps(progress, ensure_ascii=False)
+    assert "다시 보내는 중입니다…" in json.dumps(progress, ensure_ascii=False)
     controls = [
         element
         for block in progress["blocks"]
@@ -598,31 +602,240 @@ def test_lost_dispatch_cas_never_posts_or_publishes_more(worker_case):
 
 
 @pytest.mark.parametrize(
-    "status, expected",
+    "post_response, lookup_response, expected",
     [
-        (200, "accepted"),
-        (204, "accepted"),
-        (201, "unknown"),
-        (202, "unknown"),
-        (301, "unknown"),
-        (307, "unknown"),
-        (400, "unknown"),
-        (401, "unknown"),
-        (403, "unknown"),
-        (404, "unknown"),
-        (408, "unknown"),
-        (422, "unknown"),
-        (429, "unknown"),
-        (500, "unknown"),
-        (503, "unknown"),
-        (None, "unknown"),
+        (200, None, ("accepted", 200, None)),
+        (204, None, ("accepted", 204, None)),
+        (requests.ConnectTimeout, None, ("not_created", None, "dispatch_not_sent")),
+        (429, None, ("not_created", 429, "dispatch_rate_limited")),
+        (301, None, ("config", 301, "dispatch_config_error")),
+        (401, None, ("config", 401, "dispatch_config_error")),
+        (403, None, ("config", 403, "dispatch_config_error")),
+        (404, None, ("config", 404, "dispatch_config_error")),
+        (422, None, ("config", 422, "dispatch_config_error")),
+        (101, True, ("accepted", 101, None)),
+        (201, False, ("unknown", 201, "dispatch_result_unknown")),
+        (500, True, ("accepted", 500, None)),
+        (500, False, ("unknown", 500, "dispatch_result_unknown")),
+        (requests.ReadTimeout, True, ("accepted", None, None)),
+        (
+            requests.ReadTimeout,
+            requests.ConnectionError,
+            ("unknown", None, "dispatch_result_unknown"),
+        ),
+        (RuntimeError, False, ("unknown", None, "dispatch_result_unknown")),
     ],
 )
-def test_dispatch_classifier_has_no_unverified_rejection(status, expected):
-    assert firebase_function._classify_dispatch(status) == expected
+def test_dispatch_workflow_matrix(monkeypatch, caplog, post_response, lookup_response, expected):
+    lookups = []
+    sleeps = []
+
+    def post(*args, **kwargs):
+        if isinstance(post_response, type):
+            raise post_response("sensitive detail")
+        return SimpleNamespace(status_code=post_response)
+
+    def get(*args, **kwargs):
+        lookups.append(kwargs)
+        if isinstance(lookup_response, type):
+            raise lookup_response("sensitive detail")
+        runs = [{"id": 123}] if lookup_response else []
+        return SimpleNamespace(status_code=200, json=lambda: {"workflow_runs": runs})
+
+    monkeypatch.setattr(firebase_function.requests, "post", post)
+    monkeypatch.setattr(firebase_function.requests, "get", get)
+    monkeypatch.setattr(firebase_function.time, "sleep", sleeps.append)
+    dispatch = getattr(firebase_function, "_dispatch_workflow", None)
+    assert callable(dispatch)
+    result = dispatch("2026-07-31", "test-token")
+    assert (result.outcome, result.status_code, result.reason) == expected
+    assert len(lookups) == (0 if lookup_response is None else 1 if lookup_response is True else 3)
+    assert sleeps == {0: [], 1: [2], 3: [2, 3, 3]}[len(lookups)]
+    assert "sensitive detail" not in caplog.text
+    assert "test-token" not in caplog.text
 
 
-@pytest.mark.parametrize("status", [201, 301, 403, 408, 422, 500])
+def test_dispatch_workflow_timeouts_and_lookup_params(monkeypatch, caplog):
+    calls = []
+    replies = iter(
+        [
+            SimpleNamespace(status_code=401, json=lambda: {"workflow_runs": [{"id": 123}]}),
+            SimpleNamespace(status_code=403, json=lambda: {"workflow_runs": [{"id": 123}]}),
+            SimpleNamespace(status_code=200, json=lambda: {"workflow_runs": [{"id": 123}]}),
+        ]
+    )
+
+    def now(tz):
+        calls.append(("now", tz))
+        return datetime(2026, 8, 1, 0, 0, 2, tzinfo=UTC)
+
+    def post(url, **kwargs):
+        calls.append(("post", url, kwargs))
+        return SimpleNamespace(status_code=503, text="private-response-body")
+
+    def get(url, **kwargs):
+        calls.append(("get", url, kwargs))
+        return next(replies)
+
+    monkeypatch.setattr(firebase_function, "datetime", SimpleNamespace(now=now))
+    monkeypatch.setattr(firebase_function.requests, "post", post)
+    monkeypatch.setattr(firebase_function.requests, "get", get)
+    monkeypatch.setattr(
+        firebase_function.time, "sleep", lambda seconds: calls.append(("sleep", seconds))
+    )
+    dispatch = getattr(firebase_function, "_dispatch_workflow", None)
+    assert callable(dispatch)
+    result = dispatch("2026-07-31", "private-test-token")
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": "Bearer private-test-token",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    workflow_url = (
+        "https://api.github.com/repos/yunhozz/nanet-menu-bot/actions/workflows/daily-menu.yml"
+    )
+    assert calls[:2] == [
+        ("now", UTC),
+        (
+            "post",
+            workflow_url + "/dispatches",
+            {
+                "headers": headers,
+                "json": {
+                    "ref": "master",
+                    "inputs": {"dry_run": "false", "target_date": "2026-07-31"},
+                },
+                "timeout": (3.05, 10),
+                "allow_redirects": False,
+            },
+        ),
+    ]
+    assert [(step, value) for step, value, *_ in calls[2:]] == [
+        ("sleep", 2),
+        ("get", workflow_url + "/runs"),
+        ("sleep", 3),
+        ("get", workflow_url + "/runs"),
+        ("sleep", 3),
+        ("get", workflow_url + "/runs"),
+    ]
+    for _, _, kwargs in (call for call in calls if call[0] == "get"):
+        assert kwargs["headers"] == headers
+        assert kwargs["params"] == {
+            "event": "workflow_dispatch",
+            "created": ">=2026-07-31T23:59:57Z",
+            "per_page": 5,
+        }
+        assert kwargs["timeout"] == (2, 3)
+        assert kwargs["allow_redirects"] is False
+    assert (result.outcome, result.status_code, result.reason) == ("accepted", 503, None)
+    assert "private-test-token" not in caplog.text
+    assert "private-response-body" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "status, reason", [(None, "dispatch_not_sent"), (429, "dispatch_rate_limited")]
+)
+def test_worker_not_created_restores_button(worker_case, monkeypatch, status, reason):
+    case = worker_case
+
+    def post(*args, **kwargs):
+        if status is None:
+            raise requests.ConnectTimeout("request not sent")
+        return SimpleNamespace(status_code=status)
+
+    monkeypatch.setattr(firebase_function.requests, "post", post)
+    firebase_function._process_retry_attempt(case.outbox, worker_id="w1")
+    assert case.db.current["state"] == "retryable"
+    assert case.db.current["dispatch_status_code"] == status
+    assert case.db.current["reason"] == reason
+    update = case.updates[-1]
+    assert update["text"].endswith(
+        "\n다시 보내기 요청이 처리되지 않았습니다. 잠시 후 다시 눌러 주세요."
+    )
+    button = update["blocks"][-1]["elements"][0]
+    assert button["text"]["text"] == "다시 보내기"
+    assert json.loads(button["value"])["generation"] == case.db.current["generation"]
+    assert formatter.RETRY_HINT_TEXT not in json.dumps(update, ensure_ascii=False)
+
+
+def test_worker_config_blocks(worker_case):
+    case = worker_case
+    case.reply.status_code = 403
+    firebase_function._process_retry_attempt(case.outbox, worker_id="w1")
+    assert case.db.current["state"] == "blocked"
+    assert case.db.current["reason"] == "dispatch_config_error"
+    assert case.db.current["dispatch_status_code"] == 403
+    assert case.updates[-1]["text"].endswith(
+        "\n봇 설정 문제로 다시 보내지 못했습니다. 관리자 확인이 필요합니다."
+    )
+    assert "retry_daily_menu" not in json.dumps(case.updates[-1])
+
+
+@pytest.mark.parametrize(
+    "status, state, reason, copy",
+    [
+        (
+            204,
+            "accepted",
+            None,
+            "다시 보내기를 시작했습니다. 1~2분 안에 식단이 올라오고, "
+            "실패하면 새 알림으로 알려 드립니다.",
+        ),
+        (
+            500,
+            "unknown",
+            "dispatch_result_unknown",
+            "요청 결과를 확인하지 못해 중복 게시를 막으려고 버튼을 잠갔습니다. "
+            "몇 분 안에 식단이 올라오지 않으면 관리자에게 알려 주세요.",
+        ),
+    ],
+)
+def test_worker_accepted_and_unknown_copy(worker_case, status, state, reason, copy):
+    case = worker_case
+    case.reply.status_code = status
+    firebase_function._process_retry_attempt(case.outbox, worker_id="w1")
+    assert case.db.current["state"] == state
+    assert case.db.current["reason"] == reason
+    assert case.db.current["dispatch_status_code"] == status
+    assert case.updates[-1]["text"].endswith("\n" + copy)
+    assert "retry_daily_menu" not in json.dumps(case.updates[-1])
+
+
+@pytest.mark.parametrize(
+    "hint_id, hint",
+    [
+        (formatter.RETRY_HINT_BLOCK_ID, "다른 문구가 들어간 안내"),
+        ("old-context", formatter.RETRY_HINT_TEXT),
+        ("old-context", formatter.LEGACY_RETRY_HINT_TEXT),
+    ],
+)
+def test_message_with_status_removes_hint(hint_id, hint):
+    keep = {"type": "context", "elements": [{"type": "mrkdwn", "text": "유지할 안내"}]}
+    message = {
+        "text": "본문\n이전 상태\n" + hint,
+        "blocks": [
+            {
+                "type": "context",
+                "block_id": "nanet_retry_status",
+                "elements": [{"type": "plain_text", "text": "이전 상태"}],
+            },
+            {
+                "type": "context",
+                "block_id": hint_id,
+                "elements": [{"type": "mrkdwn", "text": hint}],
+            },
+            keep,
+        ],
+    }
+    result = firebase_function._message_with_status(message, "새 상태", target_date="2026-07-31")
+    assert result["text"] == "본문\n새 상태"
+    assert [block["elements"][0]["text"] for block in result["blocks"]] == [
+        "유지할 안내",
+        "새 상태",
+    ]
+
+
+@pytest.mark.parametrize("status", [101, 201, 500, 503])
 def test_unknown_status_keeps_lock_and_does_not_restore(worker_case, monkeypatch, status):
     from types import SimpleNamespace
 
@@ -638,7 +851,7 @@ def test_unknown_status_keeps_lock_and_does_not_restore(worker_case, monkeypatch
     assert len(case.posts) == 1
     assert case.db.current["state"] == "unknown"
     assert "retryable_commit" not in case.calls
-    assert "관리자 확인" in json.dumps(case.updates[-1], ensure_ascii=False)
+    assert "관리자에게 알려 주세요." in case.updates[-1]["text"]
 
 
 @pytest.mark.parametrize("failure", ["accepted_store", "accepted_display", "network"])
@@ -670,13 +883,17 @@ def test_post_result_failure_does_not_redispatch(worker_case, monkeypatch, failu
     assert case.db.current["state"] in {"dispatching", "accepted", "unknown"}
 
 
+def _mock_rate_limited_dispatch(monkeypatch, case):
+    def dispatch(target_date, token):
+        case.calls.append("dispatch")
+        return firebase_function.DispatchResult("not_created", 429, "dispatch_rate_limited")
+
+    monkeypatch.setattr(firebase_function, "_dispatch_workflow", dispatch, raising=False)
+
+
 def test_rejection_commits_generation_before_button_publish(worker_case, monkeypatch):
-    # Synthetic classifier outcome: does not assert any real HTTP code is a confirmed rejection.
     case = worker_case
-    monkeypatch.setattr(
-        firebase_function, "_classify_dispatch", lambda status: "rejected", raising=False
-    )
-    case.reply.status_code = 422
+    _mock_rate_limited_dispatch(monkeypatch, case)
     firebase_function._process_retry_attempt(case.outbox, worker_id="w1")
     assert case.calls.index("retryable_commit") < len(case.calls) - 1
     assert case.calls[-1] == "slack"
@@ -705,10 +922,7 @@ def test_failed_restore_conditionally_blocks_only_same_generation(
     worker_case, monkeypatch, new_attempt, block_failure
 ):
     case = worker_case
-    monkeypatch.setattr(
-        firebase_function, "_classify_dispatch", lambda status: "rejected", raising=False
-    )
-    case.reply.status_code = 422
+    _mock_rate_limited_dispatch(monkeypatch, case)
     original_update = firebase_function.update_message_to_slack
 
     def update(*args, **kwargs):
@@ -725,16 +939,13 @@ def test_failed_restore_conditionally_blocks_only_same_generation(
     assert case.db.current["state"] == (
         "queued" if new_attempt else "retryable" if block_failure else "blocked"
     )
-    assert len(case.posts) == 1
+    assert case.calls.count("dispatch") == 1
 
 
 @pytest.mark.parametrize("lost", [False, True])
 def test_generation_commit_failure_prevents_button_publish(worker_case, monkeypatch, lost):
     case = worker_case
-    monkeypatch.setattr(
-        firebase_function, "_classify_dispatch", lambda status: "rejected", raising=False
-    )
-    case.reply.status_code = 422
+    _mock_rate_limited_dispatch(monkeypatch, case)
     if lost:
         case.db.lost = "retryable"
     else:
@@ -863,10 +1074,7 @@ def test_crash_boundary_redelivery_never_reposts(worker_case, monkeypatch, stage
         pass
 
     if stage in {"generation", "button_published"}:
-        monkeypatch.setattr(
-            firebase_function, "_classify_dispatch", lambda status: "rejected", raising=False
-        )
-        case.reply.status_code = 422
+        _mock_rate_limited_dispatch(monkeypatch, case)
     if stage == "claim":
         original = case.db.claim_worker
 
@@ -913,9 +1121,9 @@ def test_crash_boundary_redelivery_never_reposts(worker_case, monkeypatch, stage
         monkeypatch.setattr(firebase_function, "update_message_to_slack", crash)
     with pytest.raises(Crash):
         firebase_function._process_retry_attempt(case.outbox, worker_id="w1")
-    post_count = len(case.posts)
+    post_count = case.calls.count("post") + case.calls.count("dispatch")
     firebase_function._process_retry_attempt(case.outbox, worker_id="w2")
-    assert len(case.posts) == post_count
+    assert case.calls.count("post") + case.calls.count("dispatch") == post_count
     assert post_count == (0 if stage in {"claim", "progress", "dispatching"} else 1)
 
 
